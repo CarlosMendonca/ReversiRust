@@ -80,6 +80,10 @@ impl Game {
         &self.score
     }
 
+    pub fn state(&self) -> GameState {
+        self.state
+    }
+
     fn check_move_for(&self, player: Piece, at_coord: Coord) -> MoveResult {
         let (_, square) = self.board.get_coord_square_at(at_coord);
         match square {
@@ -210,7 +214,33 @@ impl Game {
 
 impl fmt::Display for Game {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        writeln!(f, "{}", self.board)?;
+        write!(f, "{}", self.board)?;
+
+        let white_score = self.score.for_player(Piece::White);
+        let black_score = self.score.for_player(Piece::Black);
+
+        if self.state == GameState::GameOver {
+            let outcome = match white_score.cmp(&black_score) {
+                std::cmp::Ordering::Greater => "White (W) wins!",
+                std::cmp::Ordering::Less => "Black (B) wins!",
+                std::cmp::Ordering::Equal => "It's a tie!",
+            };
+            writeln!(
+                f,
+                "Game Over! {} | Score: W {} - B {}",
+                outcome, white_score, black_score
+            )?;
+        } else {
+            let player = self.current_turn.player;
+            writeln!(
+                f,
+                "Turn: {} ({}) | Score: W {} - B {}",
+                player.name(),
+                player,
+                white_score,
+                black_score
+            )?;
+        }
 
         Ok(()) // if you got here, it means there were no errors
     }
@@ -487,5 +517,22 @@ mod tests {
 
         assert_eq!(game.score.for_player(Piece::White), 4);
         assert_eq!(game.score.for_player(Piece::Black), 1);
+    }
+
+    #[test]
+    fn display_includes_active_player_and_scores() {
+        let mut game = Game::new();
+        let initial = format!("{}", game);
+        assert_eq!(
+            initial.lines().last(),
+            Some("Turn: White (W) | Score: W 2 - B 2")
+        );
+
+        game.try_play((3, 2).into()).unwrap();
+        let after_play = format!("{}", game);
+        assert_eq!(
+            after_play.lines().last(),
+            Some("Turn: Black (B) | Score: W 4 - B 1")
+        );
     }
 }

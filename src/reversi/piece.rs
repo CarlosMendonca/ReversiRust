@@ -14,6 +14,13 @@ impl Piece {
             Piece::White => Piece::Black,
         }
     }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Piece::Black => "Black",
+            Piece::White => "White",
+        }
+    }
 }
 
 impl fmt::Display for Piece {

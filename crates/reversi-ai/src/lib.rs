@@ -5,6 +5,7 @@ mod rng;
 pub mod search;
 pub mod v0_heuristic;
 pub mod v1_negamax;
+pub mod v2_texel;
 
 use reversi_core::{Coord, Game};
 
@@ -14,6 +15,7 @@ pub use random::RandomAi;
 pub use search::{SearchConfig, SearchResult, Searcher};
 pub use v0_heuristic::V0HeuristicAi;
 pub use v1_negamax::V1NegamaxAi;
+pub use v2_texel::V2TexelAi;
 
 /// Optional per-move search telemetry reported by search-based AIs.
 #[derive(Debug, Clone, Copy, Default)]
@@ -48,16 +50,18 @@ pub trait AiPlayer {
 pub enum AiKind {
     V0Heuristic,
     V1Negamax,
+    V2Texel,
 }
 
 impl AiKind {
     /// All registered AI modules, in version order.
-    pub const ALL: &'static [AiKind] = &[AiKind::V0Heuristic, AiKind::V1Negamax];
+    pub const ALL: &'static [AiKind] = &[AiKind::V0Heuristic, AiKind::V1Negamax, AiKind::V2Texel];
 
     pub fn id(self) -> &'static str {
         match self {
             AiKind::V0Heuristic => "v0",
             AiKind::V1Negamax => "v1",
+            AiKind::V2Texel => "v2",
         }
     }
 
@@ -65,6 +69,7 @@ impl AiKind {
         match self {
             AiKind::V0Heuristic => "v0 (Pothelo Heuristic)",
             AiKind::V1Negamax => "v1 (Bitboard Negamax)",
+            AiKind::V2Texel => "v2 (Texel-Tuned Negamax)",
         }
     }
 
@@ -75,6 +80,9 @@ impl AiKind {
             }
             AiKind::V1Negamax => {
                 "Bitboard Negamax + Alpha-Beta + TT + exact endgame solver (hand-tuned tapered eval)"
+            }
+            AiKind::V2Texel => {
+                "Bitboard Negamax + Alpha-Beta + TT + exact endgame solver (Texel-tuned weights)"
             }
         }
     }
@@ -91,6 +99,7 @@ impl AiKind {
         match self {
             AiKind::V0Heuristic => Box::new(V0HeuristicAi::new()),
             AiKind::V1Negamax => Box::new(V1NegamaxAi::new()),
+            AiKind::V2Texel => Box::new(V2TexelAi::new()),
         }
     }
 
@@ -98,6 +107,7 @@ impl AiKind {
         match self {
             AiKind::V0Heuristic => Box::new(V0HeuristicAi::with_seed(seed)),
             AiKind::V1Negamax => Box::new(V1NegamaxAi::new()),
+            AiKind::V2Texel => Box::new(V2TexelAi::new()),
         }
     }
 
@@ -105,6 +115,7 @@ impl AiKind {
         match self {
             AiKind::V0Heuristic => Box::new(V0HeuristicAi::with_seed(seed)),
             AiKind::V1Negamax => Box::new(V1NegamaxAi::with_config(config)),
+            AiKind::V2Texel => Box::new(V2TexelAi::with_config(config)),
         }
     }
 }

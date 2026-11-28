@@ -54,6 +54,26 @@ impl EvalWeights {
             ],
         }
     }
+
+    /// Texel-tuned weights learned via parallel self-play (40,000 depth-5 exact-endgame games, 4 generations).
+    pub const fn v2_texel() -> Self {
+        Self {
+            phases: [
+                // Phase 0: 4 discs (opening)
+                [  -29,    40,   539,  -435,  -118,    -2,    27,    72,    17],
+                // Phase 1: 16 discs (early midgame)
+                [   38,    30,   592,  -462,  -127,     6,    -4,    65,    -1],
+                // Phase 2: 28 discs (midgame)
+                [   45,     2,   637,  -415,  -100,    58,   -46,    62,   -18],
+                // Phase 3: 40 discs (late midgame)
+                [   47,     4,   618,  -370,  -124,    37,   -56,    75,     3],
+                // Phase 4: 52 discs (early endgame)
+                [  136,   -54,   554,  -284,  -101,    40,   -89,    67,    11],
+                // Phase 5: 64 discs (endgame)
+                [  210,   -61,   470,  -247,   -69,    36,  -159,    66,    60],
+            ],
+        }
+    }
 }
 
 impl Default for EvalWeights {

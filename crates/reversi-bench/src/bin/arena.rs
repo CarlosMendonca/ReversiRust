@@ -1,9 +1,9 @@
 use std::env;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use reversi_ai::{AiKind, AiPlayer, RandomAi};
+use reversi_ai::{AiKind, AiPlayer, RandomAi, SearchConfig};
 use reversi_core::{Game, GameOutcome, GameState, Piece};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,10 +33,10 @@ impl AgentSpec {
         }
     }
 
-    fn build(self, seed: u64) -> Box<dyn AiPlayer> {
+    fn build(self, seed: u64, search_cfg: SearchConfig) -> Box<dyn AiPlayer> {
         match self {
             AgentSpec::Random => Box::new(RandomAi::with_seed(seed)),
-            AgentSpec::Registered(kind) => kind.build_with_seed(seed),
+            AgentSpec::Registered(kind) => kind.build_with_search_config(seed, search_cfg),
         }
     }
 }
@@ -48,6 +48,7 @@ struct ArenaConfig {
     opening_plies: usize,
     seed: u64,
     threads: usize,
+    search: SearchConfig,
 }
 
 impl Default for ArenaConfig {
@@ -62,7 +63,47 @@ impl Default for ArenaConfig {
             opening_plies: 4,
             seed: 42,
             threads,
+            search: SearchConfig {
+                max_depth: 6,
+                time_limit: None,
+                endgame_threshold: 12,
+                tt_bits: 16,
+            },
         }
+    }
+}
+
+#[derive(Default)]
+struct PlayerTelemetry {
+    moves: u64,
+    depth_sum: u64,
+    nodes_sum: u64,
+    exact_moves: u64,
+    stat_moves: u64,
+    think_secs: f64,
+}
+
+impl PlayerTelemetry {
+    fn merge(&mut self, other: PlayerTelemetry) {
+        self.moves += other.moves;
+        self.depth_sum += other.depth_sum;
+        self.nodes_sum += other.nodes_sum;
+        self.exact_moves += other.exact_moves;
+        self.stat_moves += other.stat_moves;
+        self.think_secs += other.think_secs;
+    }
+
+    fn format_summary(&self, label: &str) -> Option<String> {
+        if self.stat_moves == 0 {
+            return None;
+        }
+        let avg_depth = self.depth_sum as f64 / self.stat_moves as f64;
+        let nps = self.nodes_sum as f64 / self.think_secs.max(1e-9);
+        let exact_pct = 100.0 * self.exact_moves as f64 / self.stat_moves as f64;
+        Some(format!(
+            "  {}: avg depth {:.2}, {:.0} NPS (per-thread), exact solves {:.1}% ({} nodes in {:.2}s CPU)",
+            label, avg_depth, nps, exact_pct, self.nodes_sum, self.think_secs
+        ))
     }
 }
 
@@ -75,6 +116,8 @@ struct ArenaStats {
     total_moves: u64,
     p1_as_white_wins: usize,
     p1_as_black_wins: usize,
+    p1_tel: PlayerTelemetry,
+    p2_tel: PlayerTelemetry,
 }
 
 impl ArenaStats {
@@ -86,6 +129,8 @@ impl ArenaStats {
         self.total_moves += other.total_moves;
         self.p1_as_white_wins += other.p1_as_white_wins;
         self.p1_as_black_wins += other.p1_as_black_wins;
+        self.p1_tel.merge(other.p1_tel);
+        self.p2_tel.merge(other.p2_tel);
     }
 }
 
@@ -133,14 +178,38 @@ fn play_single_game(
     mut game: Game,
     mut white: Box<dyn AiPlayer>,
     mut black: Box<dyn AiPlayer>,
+    white_tel: &mut PlayerTelemetry,
+    black_tel: &mut PlayerTelemetry,
 ) -> (GameOutcome, i32, u64) {
     let mut moves = 0u64;
     while game.state() != GameState::GameOver {
-        let coord = match game.current_turn().player {
-            Piece::White => white.choose_move(&game),
-            Piece::Black => black.choose_move(&game),
+        let t0 = Instant::now();
+        let (coord, stats, tel) = match game.current_turn().player {
+            Piece::White => {
+                let mv = white
+                    .choose_move(&game)
+                    .expect("White must produce a move before GameOver");
+                (mv, white.last_move_stats(), &mut *white_tel)
+            }
+            Piece::Black => {
+                let mv = black
+                    .choose_move(&game)
+                    .expect("Black must produce a move before GameOver");
+                (mv, black.last_move_stats(), &mut *black_tel)
+            }
+        };
+        let dt = t0.elapsed().as_secs_f64();
+
+        tel.moves += 1;
+        tel.think_secs += dt;
+        if let Some(st) = stats {
+            tel.stat_moves += 1;
+            tel.depth_sum += st.depth as u64;
+            tel.nodes_sum += st.nodes;
+            if st.is_exact {
+                tel.exact_moves += 1;
+            }
         }
-        .expect("active player must produce a move before GameOver");
 
         game.try_play(coord)
             .expect("AI must always produce a legal move");
@@ -153,7 +222,13 @@ fn play_single_game(
     (outcome, white_diff, moves)
 }
 
-fn record_result(stats: &mut ArenaStats, p1_piece: Piece, outcome: GameOutcome, white_diff: i32, moves: u64) {
+fn record_result(
+    stats: &mut ArenaStats,
+    p1_piece: Piece,
+    outcome: GameOutcome,
+    white_diff: i32,
+    moves: u64,
+) {
     stats.total_moves += moves;
     let p1_diff = match p1_piece {
         Piece::White => white_diff,
@@ -195,6 +270,9 @@ fn print_usage() {
     println!("  --p2 <AGENT>           Player 2 agent (default: random)");
     println!("  --games <N>            Total games to play (default: 200; rounded up to even pairs)");
     println!("  --opening-plies <K>    Random opening plies per pair (default: 4)");
+    println!("  --depth <D>            Max search depth for search-based AIs (default: 6)");
+    println!("  --time-ms <MS>         Optional per-move time limit in ms (default: none/fixed depth)");
+    println!("  --endgame <E>          Exact endgame solve empty-square threshold (default: 12)");
     println!("  --seed <SEED>          RNG seed (default: 42)");
     println!("  --threads <T>          Worker threads (default: available CPU parallelism)");
     println!("  -h, --help             Show this help message");
@@ -220,7 +298,9 @@ fn parse_args() -> Result<Option<ArenaConfig>, String> {
             }
             "--games" => {
                 let val = args.next().ok_or("Missing value for --games")?;
-                cfg.games = val.parse().map_err(|_| format!("Invalid --games '{}'", val))?;
+                cfg.games = val
+                    .parse()
+                    .map_err(|_| format!("Invalid --games '{}'", val))?;
                 if cfg.games == 0 {
                     return Err("--games must be >= 1".to_string());
                 }
@@ -231,9 +311,30 @@ fn parse_args() -> Result<Option<ArenaConfig>, String> {
                     .parse()
                     .map_err(|_| format!("Invalid --opening-plies '{}'", val))?;
             }
+            "--depth" => {
+                let val = args.next().ok_or("Missing value for --depth")?;
+                cfg.search.max_depth = val
+                    .parse()
+                    .map_err(|_| format!("Invalid --depth '{}'", val))?;
+            }
+            "--time-ms" => {
+                let val = args.next().ok_or("Missing value for --time-ms")?;
+                let ms: u64 = val
+                    .parse()
+                    .map_err(|_| format!("Invalid --time-ms '{}'", val))?;
+                cfg.search.time_limit = Some(Duration::from_millis(ms));
+            }
+            "--endgame" => {
+                let val = args.next().ok_or("Missing value for --endgame")?;
+                cfg.search.endgame_threshold = val
+                    .parse()
+                    .map_err(|_| format!("Invalid --endgame '{}'", val))?;
+            }
             "--seed" => {
                 let val = args.next().ok_or("Missing value for --seed")?;
-                cfg.seed = val.parse().map_err(|_| format!("Invalid --seed '{}'", val))?;
+                cfg.seed = val
+                    .parse()
+                    .map_err(|_| format!("Invalid --seed '{}'", val))?;
             }
             "--threads" => {
                 let val = args.next().ok_or("Missing value for --threads")?;
@@ -244,7 +345,12 @@ fn parse_args() -> Result<Option<ArenaConfig>, String> {
                     return Err("--threads must be >= 1".to_string());
                 }
             }
-            other => return Err(format!("Unknown argument '{}'. Use --help for usage.", other)),
+            other => {
+                return Err(format!(
+                    "Unknown argument '{}'. Use --help for usage.",
+                    other
+                ))
+            }
         }
     }
 
@@ -261,7 +367,6 @@ fn main() {
         }
     };
 
-    // Play color-swapped pairs so both players get identical openings as White and Black.
     let pairs = (cfg.games + 1) / 2;
     let total_games = pairs * 2;
     let next_pair = AtomicUsize::new(0);
@@ -288,16 +393,20 @@ fn main() {
                     // Game A: P1 = White, P2 = Black
                     let (out_a, diff_a, moves_a) = play_single_game(
                         opening.clone(),
-                        cfg.p1.build(pair_seed ^ 0xA11C_E001),
-                        cfg.p2.build(pair_seed ^ 0xB0B0_E002),
+                        cfg.p1.build(pair_seed ^ 0xA11C_E001, cfg.search),
+                        cfg.p2.build(pair_seed ^ 0xB0B0_E002, cfg.search),
+                        &mut local.p1_tel,
+                        &mut local.p2_tel,
                     );
                     record_result(&mut local, Piece::White, out_a, diff_a, moves_a);
 
-                    // Game B: P1 = Black, P2 = White (swapped colors on the same opening)
+                    // Game B: P1 = Black, P2 = White (swapped colors)
                     let (out_b, diff_b, moves_b) = play_single_game(
                         opening,
-                        cfg.p2.build(pair_seed ^ 0xB0B0_E003),
-                        cfg.p1.build(pair_seed ^ 0xA11C_E004),
+                        cfg.p2.build(pair_seed ^ 0xB0B0_E003, cfg.search),
+                        cfg.p1.build(pair_seed ^ 0xA11C_E004, cfg.search),
+                        &mut local.p2_tel,
+                        &mut local.p1_tel,
                     );
                     record_result(&mut local, Piece::Black, out_b, diff_b, moves_b);
                 }
@@ -347,4 +456,10 @@ fn main() {
         "Speed: {:.2}s wall ({:.1} games/s, {} moves, {:.3} ms/move wall)",
         elapsed, games_per_sec, combined.total_moves, ms_per_move
     );
+    if let Some(s) = combined.p1_tel.format_summary("P1") {
+        println!("{}", s);
+    }
+    if let Some(s) = combined.p2_tel.format_summary("P2") {
+        println!("{}", s);
+    }
 }

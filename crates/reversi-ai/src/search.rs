@@ -1,0 +1,821 @@
+use std::time::{Duration, Instant};
+
+use crate::bitboard::{BitIter, BitboardState, CORNERS, C_SQUARES, X_SQUARES};
+use crate::eval::{evaluate_with_moves, EvalWeights, SAFE_EDGES};
+use crate::MoveStats;
+
+const INF: i32 = 10_000_000;
+/// Exact endgame score multiplier: `disc_diff * 10_000` sits strictly outside
+/// `[-MAX_HEURISTIC_SCORE, +MAX_HEURISTIC_SCORE]` (`±9_000`) for any non-draw.
+pub const ENDGAME_SCORE_SCALE: i32 = 10_000;
+
+const NO_MOVE: u8 = 255;
+
+const BOUND_EMPTY: u8 = 0;
+const BOUND_EXACT: u8 = 1;
+const BOUND_LOWER: u8 = 2;
+const BOUND_UPPER: u8 = 3;
+const BOUND_MASK: u8 = 0b11;
+const FLAG_ENDGAME: u8 = 0b100;
+
+#[derive(Clone, Copy)]
+struct TtEntry {
+    key: u64,
+    score: i32,
+    depth: u8,
+    flags: u8,
+    best_move: u8,
+    age: u8,
+}
+
+impl Default for TtEntry {
+    fn default() -> Self {
+        Self {
+            key: 0,
+            score: 0,
+            depth: 0,
+            flags: BOUND_EMPTY,
+            best_move: NO_MOVE,
+            age: 0,
+        }
+    }
+}
+
+struct TranspositionTable {
+    entries: Vec<TtEntry>,
+    mask: usize,
+    age: u8,
+}
+
+impl TranspositionTable {
+    fn new(bits: u32) -> Self {
+        let size = 1usize << bits;
+        Self {
+            entries: vec![TtEntry::default(); size],
+            mask: size - 1,
+            age: 0,
+        }
+    }
+
+    #[inline]
+    fn next_generation(&mut self) {
+        self.age = self.age.wrapping_add(1);
+    }
+
+    #[inline]
+    fn probe(&self, key: u64) -> Option<TtEntry> {
+        let entry = self.entries[(key as usize) & self.mask];
+        if (entry.flags & BOUND_MASK) != BOUND_EMPTY && entry.key == key {
+            Some(entry)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn store(&mut self, key: u64, depth: u8, score: i32, bound: u8, is_endgame: bool, best_move: u8) {
+        let idx = (key as usize) & self.mask;
+        let existing = self.entries[idx];
+        let existing_empty = (existing.flags & BOUND_MASK) == BOUND_EMPTY;
+        let existing_endgame = (existing.flags & FLAG_ENDGAME) != 0;
+
+        // Replace if empty, older generation, same key with >= depth, or deeper/exact-endgame entry.
+        let should_replace = existing_empty
+            || existing.age != self.age
+            || (existing.key == key && (depth >= existing.depth || (is_endgame && !existing_endgame)))
+            || (is_endgame && !existing_endgame)
+            || depth >= existing.depth;
+
+        if should_replace {
+            self.entries[idx] = TtEntry {
+                key,
+                score,
+                depth,
+                flags: bound | if is_endgame { FLAG_ENDGAME } else { 0 },
+                best_move,
+                age: self.age,
+            };
+        }
+    }
+}
+
+/// Configuration for the Negamax + Alpha-Beta + Endgame search engine.
+#[derive(Debug, Clone, Copy)]
+pub struct SearchConfig {
+    /// Maximum iterative-deepening midgame depth.
+    pub max_depth: u8,
+    /// Optional wall-clock budget per move (`None` = fixed-depth search).
+    pub time_limit: Option<Duration>,
+    /// Number of empty squares at or below which the exact endgame solver activates.
+    pub endgame_threshold: u32,
+    /// Power-of-two exponent for transposition table size (e.g. 17 => 131,072 entries = 2 MiB).
+    pub tt_bits: u32,
+}
+
+impl Default for SearchConfig {
+    fn default() -> Self {
+        Self {
+            max_depth: 8,
+            time_limit: Some(Duration::from_millis(75)),
+            endgame_threshold: 12,
+            tt_bits: 17,
+        }
+    }
+}
+
+/// Result and telemetry returned from a single search call.
+#[derive(Debug, Clone, Copy)]
+pub struct SearchResult {
+    pub best_move: Option<u8>,
+    pub score: i32,
+    pub depth: u8,
+    pub nodes: u64,
+    pub is_exact: bool,
+}
+
+impl SearchResult {
+    pub fn move_stats(&self) -> MoveStats {
+        MoveStats {
+            depth: self.depth,
+            nodes: self.nodes,
+            is_exact: self.is_exact,
+        }
+    }
+}
+
+pub struct Searcher {
+    tt: TranspositionTable,
+    weights: EvalWeights,
+    config: SearchConfig,
+    nodes: u64,
+    deadline: Option<Instant>,
+    aborted: bool,
+}
+
+impl Searcher {
+    pub fn new(weights: EvalWeights, config: SearchConfig) -> Self {
+        Self {
+            tt: TranspositionTable::new(config.tt_bits),
+            weights,
+            config,
+            nodes: 0,
+            deadline: None,
+            aborted: false,
+        }
+    }
+
+    pub fn set_weights(&mut self, weights: EvalWeights) {
+        self.weights = weights;
+    }
+
+    #[inline(always)]
+    fn check_timeout(&mut self) -> bool {
+        if self.aborted {
+            return true;
+        }
+        if (self.nodes & 2047) == 0 {
+            if let Some(deadline) = self.deadline {
+                if Instant::now() >= deadline {
+                    self.aborted = true;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Run an exact endgame solve (returning the true final disc differential * ENDGAME_SCORE_SCALE),
+    /// even when only a single legal move exists. Useful for verification and training data labeling.
+    pub fn solve_endgame(&mut self, state: BitboardState) -> SearchResult {
+        let legal = state.legal_moves();
+        if legal == 0 {
+            let score = if state.is_terminal() {
+                state.disc_diff() * ENDGAME_SCORE_SCALE
+            } else {
+                self.tt.next_generation();
+                self.nodes = 0;
+                self.aborted = false;
+                self.deadline = None;
+                -self.negamax_endgame(state.pass(), -INF, INF, true)
+            };
+            return SearchResult {
+                best_move: None,
+                score,
+                depth: state.empty_count() as u8,
+                nodes: self.nodes,
+                is_exact: true,
+            };
+        }
+
+        self.tt.next_generation();
+        self.nodes = 0;
+        self.aborted = false;
+        self.deadline = None;
+
+        let (best_move, score) = self
+            .search_root_endgame(state, legal, NO_MOVE)
+            .expect("unbounded endgame solve cannot abort");
+        SearchResult {
+            best_move: Some(best_move),
+            score,
+            depth: state.empty_count() as u8,
+            nodes: self.nodes,
+            is_exact: true,
+        }
+    }
+
+    /// Find the best legal move for `state`.
+    pub fn search(&mut self, state: BitboardState) -> SearchResult {
+        let legal = state.legal_moves();
+        if legal == 0 {
+            return SearchResult {
+                best_move: None,
+                score: 0,
+                depth: 0,
+                nodes: 0,
+                is_exact: state.is_terminal(),
+            };
+        }
+
+        // Fast path: only one legal move.
+        if legal.count_ones() == 1 {
+            return SearchResult {
+                best_move: Some(legal.trailing_zeros() as u8),
+                score: 0,
+                depth: 1,
+                nodes: 1,
+                is_exact: false,
+            };
+        }
+
+        self.tt.next_generation();
+        self.nodes = 0;
+        self.aborted = false;
+        self.deadline = self.config.time_limit.map(|d| Instant::now() + d);
+
+        let empty = state.empty_count();
+
+        // Exact endgame solver when remaining empty squares <= threshold.
+        if empty <= self.config.endgame_threshold {
+            // First do a quick depth-1 fallback so even an immediate timeout has a legal move.
+            let (fallback_move, fallback_score) = self.search_root_midgame(state, legal, 1, NO_MOVE);
+            let mut best_move = fallback_move;
+            let mut best_score = fallback_score;
+            let mut completed_depth = 1u8;
+            let mut is_exact = false;
+
+            if !self.aborted {
+                if let Some((eg_move, eg_score)) =
+                    self.search_root_endgame(state, legal, best_move)
+                {
+                    best_move = eg_move;
+                    best_score = eg_score;
+                    completed_depth = empty as u8;
+                    is_exact = true;
+                }
+            }
+
+            return SearchResult {
+                best_move: Some(best_move),
+                score: best_score,
+                depth: completed_depth,
+                nodes: self.nodes,
+                is_exact,
+            };
+        }
+
+        // Iterative deepening midgame search.
+        let max_d = self.config.max_depth.max(1).min(empty as u8);
+        let mut best_move = legal.trailing_zeros() as u8;
+        let mut best_score = 0;
+        let mut completed_depth = 0u8;
+
+        for depth in 1..=max_d {
+            // Always complete depth 1 without timeout abort so we always have a solid move.
+            let saved_deadline = if depth == 1 { self.deadline.take() } else { None };
+            let (iter_move, iter_score) = self.search_root_midgame(state, legal, depth, best_move);
+            if depth == 1 {
+                self.deadline = saved_deadline;
+            }
+
+            if self.aborted {
+                break;
+            }
+
+            best_move = iter_move;
+            best_score = iter_score;
+            completed_depth = depth;
+
+            // Stop early if we found a proven terminal win/loss.
+            if best_score.abs() >= ENDGAME_SCORE_SCALE {
+                break;
+            }
+        }
+
+        SearchResult {
+            best_move: Some(best_move),
+            score: best_score,
+            depth: completed_depth,
+            nodes: self.nodes,
+            is_exact: best_score.abs() >= ENDGAME_SCORE_SCALE,
+        }
+    }
+
+    fn search_root_midgame(
+        &mut self,
+        state: BitboardState,
+        legal: u64,
+        depth: u8,
+        prev_best: u8,
+    ) -> (u8, i32) {
+        let mut moves = [0u8; 34];
+        let count = order_moves_midgame(state, legal, prev_best, &mut moves);
+
+        let mut alpha = -INF;
+        let beta = INF;
+        let mut best_move = moves[0];
+        let mut best_score = -INF;
+
+        for &sq in &moves[..count] {
+            let next = state.apply_move(sq);
+            let score = -self.negamax_midgame(next, depth - 1, -beta, -alpha, false);
+            if self.aborted {
+                return (best_move, best_score);
+            }
+            if score > best_score {
+                best_score = score;
+                best_move = sq;
+                if score > alpha {
+                    alpha = score;
+                }
+            }
+        }
+
+        self.tt
+            .store(state.hash(), depth, best_score, BOUND_EXACT, false, best_move);
+        (best_move, best_score)
+    }
+
+    fn negamax_midgame(
+        &mut self,
+        state: BitboardState,
+        depth: u8,
+        mut alpha: i32,
+        mut beta: i32,
+        prev_passed: bool,
+    ) -> i32 {
+        self.nodes += 1;
+        if self.check_timeout() {
+            return 0;
+        }
+
+        let orig_alpha = alpha;
+        let key = state.hash();
+        let mut tt_move = NO_MOVE;
+
+        if let Some(entry) = self.tt.probe(key) {
+            tt_move = entry.best_move;
+            let entry_endgame = (entry.flags & FLAG_ENDGAME) != 0;
+            if entry_endgame || entry.depth >= depth {
+                match entry.flags & BOUND_MASK {
+                    BOUND_EXACT => return entry.score,
+                    BOUND_LOWER => {
+                        if entry.score > alpha {
+                            alpha = entry.score;
+                        }
+                    }
+                    BOUND_UPPER => {
+                        if entry.score < beta {
+                            beta = entry.score;
+                        }
+                    }
+                    _ => {}
+                }
+                if alpha >= beta {
+                    return entry.score;
+                }
+            }
+        }
+
+        let legal = state.legal_moves();
+        if legal == 0 {
+            if prev_passed {
+                return state.disc_diff() * ENDGAME_SCORE_SCALE;
+            }
+            let passed = state.pass();
+            if passed.legal_moves() == 0 {
+                return state.disc_diff() * ENDGAME_SCORE_SCALE;
+            }
+            return -self.negamax_midgame(passed, depth, -beta, -alpha, true);
+        }
+
+        if depth == 0 {
+            return evaluate_with_moves(&state, legal, &self.weights);
+        }
+
+        let mut moves = [0u8; 34];
+        let count = order_moves_midgame(state, legal, tt_move, &mut moves);
+
+        let mut best_score = -INF;
+        let mut best_move = moves[0];
+
+        for &sq in &moves[..count] {
+            let next = state.apply_move(sq);
+            let score = -self.negamax_midgame(next, depth - 1, -beta, -alpha, false);
+            if self.aborted {
+                return 0;
+            }
+            if score > best_score {
+                best_score = score;
+                best_move = sq;
+                if score > alpha {
+                    alpha = score;
+                    if alpha >= beta {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let bound = if best_score <= orig_alpha {
+            BOUND_UPPER
+        } else if best_score >= beta {
+            BOUND_LOWER
+        } else {
+            BOUND_EXACT
+        };
+        self.tt
+            .store(key, depth, best_score, bound, false, best_move);
+        best_score
+    }
+
+    fn search_root_endgame(
+        &mut self,
+        state: BitboardState,
+        legal: u64,
+        hint_move: u8,
+    ) -> Option<(u8, i32)> {
+        let mut moves = [0u8; 34];
+        let count = order_moves_endgame(state, legal, hint_move, &mut moves);
+
+        let mut alpha = -INF;
+        let beta = INF;
+        let mut best_move = moves[0];
+        let mut best_score = -INF;
+
+        for &sq in &moves[..count] {
+            let next = state.apply_move(sq);
+            let score = -self.negamax_endgame(next, -beta, -alpha, false);
+            if self.aborted {
+                return None;
+            }
+            if score > best_score {
+                best_score = score;
+                best_move = sq;
+                if score > alpha {
+                    alpha = score;
+                }
+            }
+        }
+
+        self.tt.store(
+            state.hash(),
+            state.empty_count() as u8,
+            best_score,
+            BOUND_EXACT,
+            true,
+            best_move,
+        );
+        Some((best_move, best_score))
+    }
+
+    fn negamax_endgame(
+        &mut self,
+        state: BitboardState,
+        mut alpha: i32,
+        mut beta: i32,
+        prev_passed: bool,
+    ) -> i32 {
+        self.nodes += 1;
+        if self.check_timeout() {
+            return 0;
+        }
+
+        let empty = state.empty_count();
+        if empty == 0 {
+            return state.disc_diff() * ENDGAME_SCORE_SCALE;
+        }
+
+        let orig_alpha = alpha;
+        let key = state.hash();
+        let mut tt_move = NO_MOVE;
+
+        // Only use TT entries from exact endgame solves (prevents midgame TT pollution).
+        if empty >= 4 {
+            if let Some(entry) = self.tt.probe(key) {
+                tt_move = entry.best_move;
+                if (entry.flags & FLAG_ENDGAME) != 0 {
+                    match entry.flags & BOUND_MASK {
+                        BOUND_EXACT => return entry.score,
+                        BOUND_LOWER => {
+                            if entry.score > alpha {
+                                alpha = entry.score;
+                            }
+                        }
+                        BOUND_UPPER => {
+                            if entry.score < beta {
+                                beta = entry.score;
+                            }
+                        }
+                        _ => {}
+                    }
+                    if alpha >= beta {
+                        return entry.score;
+                    }
+                }
+            }
+        }
+
+        let legal = state.legal_moves();
+        if legal == 0 {
+            if prev_passed {
+                return state.disc_diff() * ENDGAME_SCORE_SCALE;
+            }
+            let passed = state.pass();
+            if passed.legal_moves() == 0 {
+                return state.disc_diff() * ENDGAME_SCORE_SCALE;
+            }
+            return -self.negamax_endgame(passed, -beta, -alpha, true);
+        }
+
+        let mut best_score = -INF;
+        let mut best_move = legal.trailing_zeros() as u8;
+
+        if empty <= 5 {
+            // Very shallow endgame: avoid move-ordering overhead, iterate bits directly.
+            for sq in BitIter(legal) {
+                let next = state.apply_move(sq);
+                let score = -self.negamax_endgame(next, -beta, -alpha, false);
+                if self.aborted {
+                    return 0;
+                }
+                if score > best_score {
+                    best_score = score;
+                    best_move = sq;
+                    if score > alpha {
+                        alpha = score;
+                        if alpha >= beta {
+                            break;
+                        }
+                    }
+                }
+            }
+        } else {
+            // Fastest-first ordering (fewest opponent moves first) gives huge alpha-beta cutoffs.
+            let mut moves = [0u8; 34];
+            let count = order_moves_endgame(state, legal, tt_move, &mut moves);
+
+            for &sq in &moves[..count] {
+                let next = state.apply_move(sq);
+                let score = -self.negamax_endgame(next, -beta, -alpha, false);
+                if self.aborted {
+                    return 0;
+                }
+                if score > best_score {
+                    best_score = score;
+                    best_move = sq;
+                    if score > alpha {
+                        alpha = score;
+                        if alpha >= beta {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if empty >= 4 {
+            let bound = if best_score <= orig_alpha {
+                BOUND_UPPER
+            } else if best_score >= beta {
+                BOUND_LOWER
+            } else {
+                BOUND_EXACT
+            };
+            self.tt
+                .store(key, empty as u8, best_score, bound, true, best_move);
+        }
+
+        best_score
+    }
+}
+
+/// Midgame move ordering: TT move -> corners -> safe edges -> interior -> C/X squares near empty corners.
+#[inline]
+fn order_moves_midgame(
+    state: BitboardState,
+    legal: u64,
+    tt_move: u8,
+    out: &mut [u8; 34],
+) -> usize {
+    let mut scores = [0i32; 34];
+    let mut count = 0usize;
+    let empty_corners = state.empty() & CORNERS;
+
+    for sq in BitIter(legal) {
+        let bit = 1u64 << sq;
+        let priority = if sq == tt_move {
+            100_000
+        } else if (bit & CORNERS) != 0 {
+            10_000
+        } else if (bit & SAFE_EDGES) != 0 {
+            500
+        } else if (bit & X_SQUARES) != 0 && is_adjacent_to_mask(sq, empty_corners) {
+            -2_000
+        } else if (bit & C_SQUARES) != 0 && is_adjacent_to_mask(sq, empty_corners) {
+            -500
+        } else {
+            0
+        };
+
+        // Insertion sort descending by priority (fast for typical branching factor 5..14).
+        let mut idx = count;
+        while idx > 0 && scores[idx - 1] < priority {
+            scores[idx] = scores[idx - 1];
+            out[idx] = out[idx - 1];
+            idx -= 1;
+        }
+        scores[idx] = priority;
+        out[idx] = sq;
+        count += 1;
+    }
+
+    count
+}
+
+/// Fastest-first endgame move ordering: TT move first, then fewest opponent legal moves.
+#[inline]
+fn order_moves_endgame(
+    state: BitboardState,
+    legal: u64,
+    tt_move: u8,
+    out: &mut [u8; 34],
+) -> usize {
+    let mut costs = [0i32; 34];
+    let mut count = 0usize;
+
+    for sq in BitIter(legal) {
+        let cost = if sq == tt_move {
+            -100
+        } else {
+            let next = state.apply_move(sq);
+            let opp_mob = next.legal_moves().count_ones() as i32;
+            let corner_bonus = if ((1u64 << sq) & CORNERS) != 0 { -2 } else { 0 };
+            opp_mob + corner_bonus
+        };
+
+        // Insertion sort ascending by cost (smallest opponent mobility first).
+        let mut idx = count;
+        while idx > 0 && costs[idx - 1] > cost {
+            costs[idx] = costs[idx - 1];
+            out[idx] = out[idx - 1];
+            idx -= 1;
+        }
+        costs[idx] = cost;
+        out[idx] = sq;
+        count += 1;
+    }
+
+    count
+}
+
+#[inline(always)]
+fn is_adjacent_to_mask(sq: u8, mask: u64) -> bool {
+    if mask == 0 {
+        return false;
+    }
+    let corner_bit = match sq {
+        1 | 8 | 9 => 1u64 << 0,
+        6 | 14 | 15 => 1u64 << 7,
+        48 | 49 | 57 => 1u64 << 56,
+        54 | 55 | 62 => 1u64 << 63,
+        _ => 0,
+    };
+    (mask & corner_bit) != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::bitboard::coord_to_sq;
+
+    use super::*;
+
+    /// Brute-force minimax reference solver for small endgames (no TT, no pruning)
+    /// to verify that our alpha-beta + TT endgame solver returns exact scores.
+    fn brute_force_endgame(state: BitboardState, prev_passed: bool) -> i32 {
+        if state.empty_count() == 0 {
+            return state.disc_diff() * ENDGAME_SCORE_SCALE;
+        }
+        let legal = state.legal_moves();
+        if legal == 0 {
+            if prev_passed || state.pass().legal_moves() == 0 {
+                return state.disc_diff() * ENDGAME_SCORE_SCALE;
+            }
+            return -brute_force_endgame(state.pass(), true);
+        }
+        let mut best = -INF;
+        for sq in BitIter(legal) {
+            let score = -brute_force_endgame(state.apply_move(sq), false);
+            if score > best {
+                best = score;
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn exact_endgame_solver_matches_brute_force_on_pass_and_terminal_positions() {
+        // Construct a 6-empty endgame from a random playout and compare against brute force.
+        let mut rng = crate::rng::Rng::with_seed(0xE4D6_A3E1);
+        let mut tested = 0;
+
+        for _ in 0..40 {
+            let mut state = BitboardState::standard_start();
+            while state.empty_count() > 7 && !state.is_terminal() {
+                let legal = state.legal_moves();
+                if legal == 0 {
+                    state = state.pass();
+                    continue;
+                }
+                let moves: Vec<u8> = BitIter(legal).collect();
+                let sq = moves[rng.next_usize(moves.len())];
+                state = state.apply_move(sq);
+            }
+
+            if state.is_terminal() || state.legal_moves() == 0 {
+                continue;
+            }
+
+            let expected = brute_force_endgame(state, false);
+            let mut searcher = Searcher::new(
+                EvalWeights::v1_default(),
+                SearchConfig {
+                    max_depth: 8,
+                    time_limit: None,
+                    endgame_threshold: 10,
+                    tt_bits: 14,
+                },
+            );
+            let res = searcher.solve_endgame(state);
+            assert!(res.is_exact, "should run exact endgame solve");
+            assert_eq!(res.score, expected, "exact endgame score must match brute force");
+            let chosen = res.best_move.expect("must pick a legal move");
+            assert_ne!(state.legal_moves() & (1u64 << chosen), 0);
+
+            if state.legal_moves().count_ones() > 1 {
+                let search_res = searcher.search(state);
+                assert!(search_res.is_exact, "search() should run exact solve below threshold");
+                assert_eq!(search_res.score, expected);
+            }
+            tested += 1;
+        }
+
+        assert!(tested >= 10, "expected to verify at least 10 endgame positions");
+    }
+
+    #[test]
+    fn midgame_search_takes_available_corner() {
+        let mut searcher = Searcher::new(
+            EvalWeights::v1_default(),
+            SearchConfig {
+                max_depth: 4,
+                time_limit: None,
+                endgame_threshold: 10,
+                tt_bits: 14,
+            },
+        );
+        // White (`me`) can take corner A1 (0) via (0,1)=opp, (0,2)=me
+        // or interior (3,2) via (3,3)=opp, (3,4)=me.
+        let me = (1u64 << coord_to_sq((0, 2).into())) | (1u64 << coord_to_sq((3, 4).into()));
+        let opp = (1u64 << coord_to_sq((0, 1).into())) | (1u64 << coord_to_sq((3, 3).into()));
+        let state = BitboardState::new(me, opp);
+
+        let res = searcher.search(state);
+        assert_eq!(res.best_move, Some(0));
+        assert!(res.nodes > 0);
+        assert_eq!(res.depth, 4);
+    }
+
+    #[test]
+    fn handles_single_legal_move_and_terminal_gracefully() {
+        let mut searcher = Searcher::new(EvalWeights::v1_default(), SearchConfig::default());
+
+        let single = BitboardState::new(1u64 << 0, 1u64 << 1);
+        let res = searcher.search(single);
+        assert_eq!(res.best_move, Some(2));
+
+        let terminal = BitboardState::new(0b111, 0);
+        let res_term = searcher.search(terminal);
+        assert_eq!(res_term.best_move, None);
+    }
+}

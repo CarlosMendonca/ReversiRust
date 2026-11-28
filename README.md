@@ -18,6 +18,7 @@ A modular Reversi (Othello) engine, interactive terminal client, and pluggable A
 
 ### Available AI Modules (`reversi-ai`)
 - **`v0` (`V0HeuristicAi`)** — *Pothelo Heuristic*: bug-fixed extraction of the original 2002 C 1-ply heuristic (8×8 positional weight matrix + opponent opportunity minimization + uniform random tie-breaking).
+- **`v1` (`V1NegamaxAi`)** — *Bitboard Negamax*: two-`u64` bitboard Negamax with Alpha-Beta pruning, Iterative Deepening, Transposition Table, move ordering, exact endgame solver (12 empty squares), and hand-tuned phase-interpolated integer evaluation.
 
 ## Environment Setup
 
@@ -78,6 +79,10 @@ All arena matches use color-swapped pairs on identical randomized 4-ply openings
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
 | Step 1 | `v0` vs. `random` | 200 | 186 - 5 - 9 | 94.2% | +485.8 | +23.34 | `0.02s` wall (12,213 games/s) |
 | Step 1 | `v0` vs. `v0` | 200 | 91 - 2 - 107 | 46.0% | -27.9 | -0.88 | Sanity check (within ±50 Elo 95% CI at N=200) |
+| Step 2 | `v1` (d=2, eg=0) vs. `v0` | 400 | 326 - 2 - 72 | 81.8% | +260.5 | +23.29 | Apples-to-apples 2-ply comparison (pure minimax + eval gain) |
+| Step 2 | `v1` (d=6, eg=12) vs. `v0` | 1000 | 997 - 0 - 3 | 99.7% | +1008.6 | +52.52 | `1.27s` wall (787 games/s, 6.14M NPS/thread, 21.4% exact solves) |
+| Step 2 | `v1` (d=6, eg=12) vs. `random` | 200 | 200 - 0 - 0 | 100.0% | +inf | +55.70 | `0.38s` wall (525 games/s, 5.93M NPS/thread, 22.1% exact solves) |
+| Step 2 | `v1` (d=7, eg=12, 1 thread) vs. `v0` | 20 | 20 - 0 - 0 | 100.0% | +inf | +55.00 | Single-threaded throughput check: **10.58M NPS** (avg depth 6.78) |
 
 ---
 
@@ -94,10 +99,10 @@ Planned step-by-step progression from the `v0` heuristic baseline to search-base
   - `v0` vs. `v0`: **91W - 2D - 107L (46.0%, -0.88 avg disc margin)**
 
 ### Step 2: `v1` AI — Bitboard Negamax + Alpha-Beta + Exact Endgame Solver (Hand-Tuned)
-- [ ] Implement Negamax with Alpha-Beta pruning, Iterative Deepening (with safe abort returning the last completed depth), fixed-size Transposition Table (with bound flags and clean separation between midgame heuristic entries and exact endgame solves), and move ordering (TT move → corners → shallow mobility/positional ordering).
-- [ ] Implement an exact endgame solver for the final empty squares (starting around 10–12 empty squares) using fastest-first (least opponent mobility) move ordering.
-- [ ] Parameterize heuristic features in integer arithmetic (`i32`) with smooth linear phase interpolation across game stages: mobility, potential mobility, corners, vacant-corner X/C squares, frontier discs, parity, and disc count.
-- [ ] Register as `v1` in `AiKind` and benchmark `v1` vs. `v0` in `arena` (target `500k+` single-threaded NPS in `--release`).
+- [x] Implement Negamax with Alpha-Beta pruning, Iterative Deepening (with safe abort returning the last completed depth), fixed-size Transposition Table (with bound flags and clean separation between midgame heuristic entries and exact endgame solves), and move ordering (TT move → corners → safe edges → interior → empty-corner C/X squares).
+- [x] Implement an exact endgame solver for the final empty squares (default 12 empty squares) using fastest-first (least opponent mobility) move ordering, verified against brute-force minimax.
+- [x] Parameterize heuristic features in integer arithmetic (`i32`) with smooth linear phase interpolation across game stages: mobility, potential mobility, corners, vacant-corner X/C squares, safe/anchored edges, frontier discs, parity, and disc count.
+- [x] Register as `v1` in `AiKind` and benchmark `v1` vs. `v0` in `arena` (**10.58M** single-threaded NPS in `--release`, 997–3 / **+1008.6 Elo** vs. `v0` over 1,000 games).
 
 ### Step 3: `v2` AI — Parallel Self-Play & Texel-Tuned Heuristics
 - [ ] Add a `tune` binary in `crates/reversi-bench` that generates diverse self-play games in parallel across CPU cores with randomized openings and exact endgame finishes so outcome labels reflect ground truth.

@@ -1,13 +1,27 @@
 pub mod bitboard;
+pub mod eval;
 pub mod random;
 mod rng;
+pub mod search;
 pub mod v0_heuristic;
+pub mod v1_negamax;
 
 use reversi_core::{Coord, Game};
 
 pub use bitboard::BitboardState;
+pub use eval::EvalWeights;
 pub use random::RandomAi;
+pub use search::{SearchConfig, SearchResult, Searcher};
 pub use v0_heuristic::V0HeuristicAi;
+pub use v1_negamax::V1NegamaxAi;
+
+/// Optional per-move search telemetry reported by search-based AIs.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MoveStats {
+    pub depth: u8,
+    pub nodes: u64,
+    pub is_exact: bool,
+}
 
 /// Common interface implemented by all pluggable Reversi AI modules.
 pub trait AiPlayer {
@@ -22,27 +36,35 @@ pub trait AiPlayer {
 
     /// Choose a legal move for the current turn's player, or `None` if no legal moves exist.
     fn choose_move(&mut self, game: &Game) -> Option<Coord>;
+
+    /// Optional telemetry from the most recent `choose_move` call.
+    fn last_move_stats(&self) -> Option<MoveStats> {
+        None
+    }
 }
 
 /// Registry of available AI implementations that can be selected before or during a game.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AiKind {
     V0Heuristic,
+    V1Negamax,
 }
 
 impl AiKind {
     /// All registered AI modules, in version order.
-    pub const ALL: &'static [AiKind] = &[AiKind::V0Heuristic];
+    pub const ALL: &'static [AiKind] = &[AiKind::V0Heuristic, AiKind::V1Negamax];
 
     pub fn id(self) -> &'static str {
         match self {
             AiKind::V0Heuristic => "v0",
+            AiKind::V1Negamax => "v1",
         }
     }
 
     pub fn name(self) -> &'static str {
         match self {
             AiKind::V0Heuristic => "v0 (Pothelo Heuristic)",
+            AiKind::V1Negamax => "v1 (Bitboard Negamax)",
         }
     }
 
@@ -50,6 +72,9 @@ impl AiKind {
         match self {
             AiKind::V0Heuristic => {
                 "1-ply positional weights + opponent opportunity minimization (bug-fixed 2002 C heuristic)"
+            }
+            AiKind::V1Negamax => {
+                "Bitboard Negamax + Alpha-Beta + TT + exact endgame solver (hand-tuned tapered eval)"
             }
         }
     }
@@ -65,12 +90,21 @@ impl AiKind {
     pub fn build(self) -> Box<dyn AiPlayer> {
         match self {
             AiKind::V0Heuristic => Box::new(V0HeuristicAi::new()),
+            AiKind::V1Negamax => Box::new(V1NegamaxAi::new()),
         }
     }
 
     pub fn build_with_seed(self, seed: u64) -> Box<dyn AiPlayer> {
         match self {
             AiKind::V0Heuristic => Box::new(V0HeuristicAi::with_seed(seed)),
+            AiKind::V1Negamax => Box::new(V1NegamaxAi::new()),
+        }
+    }
+
+    pub fn build_with_search_config(self, seed: u64, config: SearchConfig) -> Box<dyn AiPlayer> {
+        match self {
+            AiKind::V0Heuristic => Box::new(V0HeuristicAi::with_seed(seed)),
+            AiKind::V1Negamax => Box::new(V1NegamaxAi::with_config(config)),
         }
     }
 }

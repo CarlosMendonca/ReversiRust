@@ -1,3 +1,5 @@
+use std::cmp::Ordering;
+use std::error::Error;
 use std::fmt;
 
 use crate::reversi::board::Board;
@@ -5,12 +7,13 @@ use crate::reversi::coord::{Coord, Vector};
 use crate::reversi::piece::*;
 use crate::reversi::move_result::*;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Turn {
     pub player: Piece,
     pub valid_moves: Vec<PositionalOutcome>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GameState {
     New,
     Played,
@@ -18,6 +21,13 @@ pub enum GameState {
     GameOver,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GameOutcome {
+    Winner(Piece),
+    Tie,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Score {
     black: usize,
     white: usize,
@@ -72,6 +82,10 @@ impl Game {
         game
     }
 
+    pub fn board(&self) -> &Board {
+        &self.board
+    }
+
     pub fn current_turn(&self) -> &Turn {
         &self.current_turn
     }
@@ -82,6 +96,21 @@ impl Game {
 
     pub fn state(&self) -> GameState {
         self.state
+    }
+
+    pub fn outcome(&self) -> Option<GameOutcome> {
+        if self.state != GameState::GameOver {
+            return None;
+        }
+
+        let white = self.score.for_player(Piece::White);
+        let black = self.score.for_player(Piece::Black);
+
+        Some(match white.cmp(&black) {
+            Ordering::Greater => GameOutcome::Winner(Piece::White),
+            Ordering::Less => GameOutcome::Winner(Piece::Black),
+            Ordering::Equal => GameOutcome::Tie,
+        })
     }
 
     fn check_move_for(&self, player: Piece, at_coord: Coord) -> MoveResult {
@@ -212,41 +241,13 @@ impl Game {
     }
 }
 
-impl fmt::Display for Game {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{}", self.board)?;
-
-        let white_score = self.score.for_player(Piece::White);
-        let black_score = self.score.for_player(Piece::Black);
-
-        if self.state == GameState::GameOver {
-            let outcome = match white_score.cmp(&black_score) {
-                std::cmp::Ordering::Greater => "White (W) wins!",
-                std::cmp::Ordering::Less => "Black (B) wins!",
-                std::cmp::Ordering::Equal => "It's a tie!",
-            };
-            writeln!(
-                f,
-                "Game Over! {} | Score: W {} - B {}",
-                outcome, white_score, black_score
-            )?;
-        } else {
-            let player = self.current_turn.player;
-            writeln!(
-                f,
-                "Turn: {} ({}) | Score: W {} - B {}",
-                player.name(),
-                player,
-                white_score,
-                black_score
-            )?;
-        }
-
-        Ok(()) // if you got here, it means there were no errors
+impl Default for Game {
+    fn default() -> Self {
+        Game::new()
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlayError {
     InvalidMove,
     OutOfBounds,
@@ -263,9 +264,11 @@ impl fmt::Display for PlayError {
     }
 }
 
+impl Error for PlayError {}
+
 #[cfg(test)]
 mod tests {
-    use super::{BoardSquare, Game, Piece, MoveResult, PositionalOutcome, Turn};
+    use super::{BoardSquare, Game, GameOutcome, MoveResult, Piece, PositionalOutcome, Score, Turn};
     use crate::reversi::{coord::Coord, game::GameState};
 
     #[test]
@@ -520,19 +523,19 @@ mod tests {
     }
 
     #[test]
-    fn display_includes_active_player_and_scores() {
-        let mut game = Game::new();
-        let initial = format!("{}", game);
-        assert_eq!(
-            initial.lines().last(),
-            Some("Turn: White (W) | Score: W 2 - B 2")
+    fn outcome_reports_none_while_playing_and_winner_on_game_over() {
+        let mut game = generate_endgame(
+            &[(0, 0).into(), (7, 5).into()],
+            &[(0, 1).into(), (7, 6).into()],
         );
+        // Set scores to match the endgame board: 60 White, 2 Black
+        game.score = Score::new(2, 60);
 
-        game.try_play((3, 2).into()).unwrap();
-        let after_play = format!("{}", game);
-        assert_eq!(
-            after_play.lines().last(),
-            Some("Turn: Black (B) | Score: W 4 - B 1")
-        );
+        assert_eq!(game.outcome(), None);
+
+        game.try_play((7, 6).into()).unwrap();
+
+        assert_eq!(game.state(), GameState::GameOver);
+        assert_eq!(game.outcome(), Some(GameOutcome::Winner(Piece::White)));
     }
 }

@@ -1,13 +1,13 @@
 use crate::reversi::coord::Coord;
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MoveResult {
     Valid(PositionalOutcome),
     Invalid,
     OutOfBounds,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PositionalOutcome {
     played_coord: Coord,
     changed_coords: Vec<Coord>,

@@ -1,7 +1,7 @@
 use array2d::Array2D;
 
-use crate::reversi::coord::{Coord, Vector};
-use crate::reversi::piece::{BoardSquare, Piece};
+use crate::coord::{Coord, Vector};
+use crate::piece::{BoardSquare, Piece};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Board {
@@ -73,7 +73,7 @@ impl Default for Board {
 #[cfg(test)]
 mod tests {
     use super::{Board, BoardSquare, Piece};
-    use crate::reversi::coord::Coord;
+    use crate::coord::Coord;
 
     #[test]
     fn can_initialize_board() {

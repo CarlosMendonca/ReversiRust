@@ -1,4 +1,4 @@
-use crate::reversi::coord::Coord;
+use crate::coord::Coord;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MoveResult {

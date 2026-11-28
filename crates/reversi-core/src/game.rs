@@ -2,10 +2,10 @@ use std::cmp::Ordering;
 use std::error::Error;
 use std::fmt;
 
-use crate::reversi::board::Board;
-use crate::reversi::coord::{Coord, Vector};
-use crate::reversi::piece::*;
-use crate::reversi::move_result::*;
+use crate::board::Board;
+use crate::coord::{Coord, Vector};
+use crate::piece::*;
+use crate::move_result::*;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Turn {
@@ -269,7 +269,7 @@ impl Error for PlayError {}
 #[cfg(test)]
 mod tests {
     use super::{BoardSquare, Game, GameOutcome, MoveResult, Piece, PositionalOutcome, Score, Turn};
-    use crate::reversi::{coord::Coord, game::GameState};
+    use crate::{coord::Coord, game::GameState};
 
     #[test]
     fn can_initialize_game() {

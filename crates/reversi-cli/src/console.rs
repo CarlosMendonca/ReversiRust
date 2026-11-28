@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 use std::io::{self, BufRead, Write};
 
-use reversi_rust::{Board, BoardSquare, Coord, Game, GameOutcome, GameState, Piece};
+use reversi_core::{Board, BoardSquare, Coord, Game, GameOutcome, GameState, Piece};
 
 const CLEAR_SCREEN_AND_HOME: &str = "\x1B[2J\x1B[H";
 const HEADER: &str = "   | A | B | C | D | E | F | G | H |";

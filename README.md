@@ -1,4 +1,9 @@
-# Text-based Reversi written in Rust
+# Reversi in Rust
+
+## Workspace Structure
+
+- `crates/reversi-core` — Presentation-agnostic core Reversi game engine library (`reversi_core`).
+- `crates/reversi-cli` — Interactive terminal client (`reversi-cli`) built on `reversi-core`.
 
 ## Environment Setup
 

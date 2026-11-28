@@ -22,7 +22,7 @@ pub enum BoardSquare {
 
 #[cfg(test)]
 mod tests {
-    use crate::reversi::piece::Piece;
+    use crate::piece::Piece;
 
     #[test]
     fn can_determine_opponent() {

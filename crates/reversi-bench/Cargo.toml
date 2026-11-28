@@ -1,0 +1,8 @@
+[package]
+name = "reversi-bench"
+version = "0.1.0"
+edition = "2018"
+
+[dependencies]
+reversi-ai = { path = "../reversi-ai" }
+reversi-core = { path = "../reversi-core" }

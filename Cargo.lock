@@ -16,6 +16,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "reversi-bench"
+version = "0.1.0"
+dependencies = [
+ "reversi-ai",
+ "reversi-core",
+]
+
+[[package]]
 name = "reversi-cli"
 version = "0.1.0"
 dependencies = [

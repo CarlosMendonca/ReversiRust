@@ -1,30 +1,116 @@
 # Reversi in Rust
 
+A modular Reversi (Othello) engine, interactive terminal client, and pluggable AI sandbox written in Rust.
+
 ## Workspace Structure
 
-- `crates/reversi-core` — Presentation-agnostic core Reversi game engine library (`reversi_core`).
-- `crates/reversi-cli` — Interactive terminal client (`reversi-cli`) built on `reversi-core`.
+- `crates/reversi-core` — Presentation-agnostic core Reversi rules and board engine (`reversi_core`).
+- `crates/reversi-ai` — Pluggable AI trait (`AiPlayer`), registry (`AiKind`), fast two-`u64` bitboard engine (`BitboardState`), and AI implementations (`reversi_ai`).
+- `crates/reversi-cli` — Interactive terminal client (`reversi-cli`) supporting hot-seat play, Human vs. AI, AI vs. AI, and live mid-game AI switching.
+- `crates/reversi-bench` — Parallel arena match runner (`arena`) and future self-play/training binaries.
+
+## Current Features
+
+### Console Client (`reversi-cli`)
+- In-place terminal rendering with crisp hollow/filled discs (`○` White, `●` Black), dimmed Unicode box-drawing grid lines, legal-move dots (`·`), and bracketed last-move highlights (`[○]` / `[●]`).
+- Defaults to **Human vs. Human** hot-seating, or launch directly against an AI via CLI flags (`-w` / `-b`).
+- Switch either or both players between Human and any registered AI at **any point during a game**.
+
+### Available AI Modules (`reversi-ai`)
+- **`v0` (`V0HeuristicAi`)** — *Pothelo Heuristic*: bug-fixed extraction of the original 2002 C 1-ply heuristic (8×8 positional weight matrix + opponent opportunity minimization + uniform random tie-breaking).
 
 ## Environment Setup
 
 ### mise
 
 This project includes a `mise.toml` for managing the Rust toolchain. With [mise](https://mise.jdx.dev/) installed, run:
-```
-$ mise install
+```bash
+mise install
 ```
 
 ### devenv (Nix)
 
-This project also has Nix support with the help of devenv. To get started, type the following to set up the environment (devenv must be installed):
-```
-$ devenv shell
+This project also has Nix support via [devenv](https://devenv.sh/):
+```bash
+devenv shell
 ```
 
 ## Usage
 
-Once the environment is set up, use Rust's own tools:
+Run the test suite across all workspace crates:
+```bash
+cargo test --workspace
 ```
-$ cargo test
-$ cargo run
+
+Play in the terminal:
+```bash
+cargo run                     # Human vs. Human (hot-seat)
+cargo run -- -b v0            # Human (White) vs. v0 AI (Black)
+cargo run -- -w v0 -b v0      # AI vs. AI watch mode
+cargo run -- --list-ais       # List registered AI modules
 ```
+
+Run head-to-head AI benchmarks with `arena`:
+```bash
+cargo run --release -p reversi-bench --bin arena -- --p1 v0 --p2 random --games 200
+```
+
+### In-Game Commands
+
+| Command | Action |
+| :--- | :--- |
+| `C4` (or `A1`–`H8`) | Play a move at the given coordinate |
+| `ai` | List all available AI modules and usage |
+| `ai <w\|b\|both> <human\|ID>` | Switch White, Black, or both players mid-game (e.g. `ai b v0`, `ai b human`) |
+| `hint [ID]` | Ask an AI for a suggested move without playing it |
+| `new` / `restart` | Start a new game keeping current player controllers |
+| `Enter` / `run` | In AI vs. AI mode: step one move (`Enter`) or finish automatically (`run`) |
+| `help` / `?` | Show command help |
+| `q` / `quit` | Exit |
+
+---
+
+## Benchmarks
+
+All arena matches use color-swapped pairs on identical randomized 4-ply openings (`seed = 42`, `--release`, 24-thread CPU).
+
+| Step | Matchup (P1 vs. P2) | Games | W - D - L | P1 Score | Est. Elo | Avg Margin | Notes |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| Step 1 | `v0` vs. `random` | 200 | 186 - 5 - 9 | 94.2% | +485.8 | +23.34 | `0.02s` wall (12,213 games/s) |
+| Step 1 | `v0` vs. `v0` | 200 | 91 - 2 - 107 | 46.0% | -27.9 | -0.88 | Sanity check (within ±50 Elo 95% CI at N=200) |
+
+---
+
+## TODO / AI Roadmap
+
+Planned step-by-step progression from the `v0` heuristic baseline to search-based and trained AIs:
+
+### Step 1: Bitboard Engine & Arena Harness
+- [x] Add two-`u64` (`me`, `opp`) `BitboardState` in `reversi-ai` with branchless 8-direction shift-and-mask legal move generation, disc flipping, forced pass/terminal handling, and fast non-symmetric 64-bit hashing.
+- [x] Verify bitboard correctness with canonical Othello Perft tests (depths 1–7: `4`, `12`, `56`, `244`, `1,396`, `8,200`, `55,092`) and randomized fuzz equivalence tests against `reversi-core::Game`.
+- [x] Create `crates/reversi-bench` with a parallel `arena` match runner (swapped colors per opening pair, randomized opening plies, W/D/L, Elo estimate, avg disc margin, and throughput metrics).
+- [x] Record baseline `arena` win rates for `v0` (200 games, 4 opening plies, seed 42):
+  - `v0` vs. `random`: **186W - 5D - 9L (94.2%, +485.8 Elo, +23.34 avg disc margin)**
+  - `v0` vs. `v0`: **91W - 2D - 107L (46.0%, -0.88 avg disc margin)**
+
+### Step 2: `v1` AI — Bitboard Negamax + Alpha-Beta + Exact Endgame Solver (Hand-Tuned)
+- [ ] Implement Negamax with Alpha-Beta pruning, Iterative Deepening (with safe abort returning the last completed depth), fixed-size Transposition Table (with bound flags and clean separation between midgame heuristic entries and exact endgame solves), and move ordering (TT move → corners → shallow mobility/positional ordering).
+- [ ] Implement an exact endgame solver for the final empty squares (starting around 10–12 empty squares) using fastest-first (least opponent mobility) move ordering.
+- [ ] Parameterize heuristic features in integer arithmetic (`i32`) with smooth linear phase interpolation across game stages: mobility, potential mobility, corners, vacant-corner X/C squares, frontier discs, parity, and disc count.
+- [ ] Register as `v1` in `AiKind` and benchmark `v1` vs. `v0` in `arena` (target `500k+` single-threaded NPS in `--release`).
+
+### Step 3: `v2` AI — Parallel Self-Play & Texel-Tuned Heuristics
+- [ ] Add a `tune` binary in `crates/reversi-bench` that generates diverse self-play games in parallel across CPU cores with randomized openings and exact endgame finishes so outcome labels reflect ground truth.
+- [ ] Implement Texel tuning (Adam/SGD logistic MSE with L2 regularization and a game-level train/validation split) to optimize phase-interpolated feature weights over 2–3 iterative self-play generations.
+- [ ] Export learned weights as integer-scaled constants in `reversi-ai`, register as `v2`, and verify `v2` beats `v1` and `v0` in `arena`.
+
+### Step 4 (Optional): Pattern-Table Evaluator (Logistello / Edax Style)
+- [ ] Replace or augment the small scalar feature set with base-3 edge, corner (3×3), and diagonal pattern lookup tables trained with the same Texel pipeline for faster leaf evaluation and much stronger positional play.
+
+### Step 5 (Optional): `v3` AI — GPU-Trained NNUE Evaluator
+- [ ] Use the fast multi-core bitboard engine to generate 1M+ endgame-solved positions.
+- [ ] Train a compact NNUE evaluator on GPU (e.g. RTX 2080 Ti via Rust `burn`/`wgpu` or a PyTorch CUDA trainer configured in `devenv.nix`).
+- [ ] Export quantized (`i16`/`i8`) weights back into pure Rust for fast CPU inference inside the bitboard Alpha-Beta search with zero runtime GPU dependency.
+
+### Step 6 (Optional): `v4` AI — GPU AlphaZero-Style ResNet + Batched MCTS
+- [ ] Train an 8×8 policy + value CNN/ResNet via self-play MCTS with batched GPU inference on the RTX 2080 Ti, exposing a distinct non-Alpha-Beta opponent in `AiKind`.

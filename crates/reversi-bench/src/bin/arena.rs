@@ -1,0 +1,350 @@
+use std::env;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::Instant;
+
+use reversi_ai::{AiKind, AiPlayer, RandomAi};
+use reversi_core::{Game, GameOutcome, GameState, Piece};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgentSpec {
+    Random,
+    Registered(AiKind),
+}
+
+impl AgentSpec {
+    fn parse(s: &str) -> Result<Self, String> {
+        if s.eq_ignore_ascii_case("random") {
+            return Ok(AgentSpec::Random);
+        }
+        AiKind::from_id(s)
+            .map(AgentSpec::Registered)
+            .ok_or_else(|| {
+                let mut ids: Vec<&str> = vec!["random"];
+                ids.extend(AiKind::ALL.iter().map(|k| k.id()));
+                format!("Unknown agent '{}'. Available: {}", s, ids.join(", "))
+            })
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            AgentSpec::Random => "random",
+            AgentSpec::Registered(kind) => kind.id(),
+        }
+    }
+
+    fn build(self, seed: u64) -> Box<dyn AiPlayer> {
+        match self {
+            AgentSpec::Random => Box::new(RandomAi::with_seed(seed)),
+            AgentSpec::Registered(kind) => kind.build_with_seed(seed),
+        }
+    }
+}
+
+struct ArenaConfig {
+    p1: AgentSpec,
+    p2: AgentSpec,
+    games: usize,
+    opening_plies: usize,
+    seed: u64,
+    threads: usize,
+}
+
+impl Default for ArenaConfig {
+    fn default() -> Self {
+        let threads = thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        Self {
+            p1: AgentSpec::Registered(AiKind::V0Heuristic),
+            p2: AgentSpec::Random,
+            games: 200,
+            opening_plies: 4,
+            seed: 42,
+            threads,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ArenaStats {
+    p1_wins: usize,
+    p2_wins: usize,
+    draws: usize,
+    p1_disc_diff_sum: i64,
+    total_moves: u64,
+    p1_as_white_wins: usize,
+    p1_as_black_wins: usize,
+}
+
+impl ArenaStats {
+    fn merge(&mut self, other: ArenaStats) {
+        self.p1_wins += other.p1_wins;
+        self.p2_wins += other.p2_wins;
+        self.draws += other.draws;
+        self.p1_disc_diff_sum += other.p1_disc_diff_sum;
+        self.total_moves += other.total_moves;
+        self.p1_as_white_wins += other.p1_as_white_wins;
+        self.p1_as_black_wins += other.p1_as_black_wins;
+    }
+}
+
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn next_usize(&mut self, upper: usize) -> usize {
+        let bound = upper as u64;
+        let threshold = (u64::MAX - bound + 1) % bound;
+        loop {
+            let v = self.next_u64();
+            if v >= threshold {
+                return (v % bound) as usize;
+            }
+        }
+    }
+}
+
+fn generate_opening(opening_plies: usize, seed: u64) -> Game {
+    let mut game = Game::new();
+    let mut rng = SplitMix64(seed);
+    for _ in 0..opening_plies {
+        if game.state() == GameState::GameOver {
+            break;
+        }
+        let valid = &game.current_turn().valid_moves;
+        if valid.is_empty() {
+            break;
+        }
+        let coord = *valid[rng.next_usize(valid.len())].coord();
+        game.try_play(coord).expect("opening move must be legal");
+    }
+    game
+}
+
+fn play_single_game(
+    mut game: Game,
+    mut white: Box<dyn AiPlayer>,
+    mut black: Box<dyn AiPlayer>,
+) -> (GameOutcome, i32, u64) {
+    let mut moves = 0u64;
+    while game.state() != GameState::GameOver {
+        let coord = match game.current_turn().player {
+            Piece::White => white.choose_move(&game),
+            Piece::Black => black.choose_move(&game),
+        }
+        .expect("active player must produce a move before GameOver");
+
+        game.try_play(coord)
+            .expect("AI must always produce a legal move");
+        moves += 1;
+    }
+
+    let outcome = game.outcome().expect("GameOver must have an outcome");
+    let white_diff = game.score().for_player(Piece::White) as i32
+        - game.score().for_player(Piece::Black) as i32;
+    (outcome, white_diff, moves)
+}
+
+fn record_result(stats: &mut ArenaStats, p1_piece: Piece, outcome: GameOutcome, white_diff: i32, moves: u64) {
+    stats.total_moves += moves;
+    let p1_diff = match p1_piece {
+        Piece::White => white_diff,
+        Piece::Black => -white_diff,
+    };
+    stats.p1_disc_diff_sum += p1_diff as i64;
+
+    match outcome {
+        GameOutcome::Tie => stats.draws += 1,
+        GameOutcome::Winner(w) if w == p1_piece => {
+            stats.p1_wins += 1;
+            match p1_piece {
+                Piece::White => stats.p1_as_white_wins += 1,
+                Piece::Black => stats.p1_as_black_wins += 1,
+            }
+        }
+        GameOutcome::Winner(_) => stats.p2_wins += 1,
+    }
+}
+
+fn estimate_elo(score_rate: f64) -> String {
+    if score_rate <= 0.0001 {
+        return "-inf".to_string();
+    }
+    if score_rate >= 0.9999 {
+        return "+inf".to_string();
+    }
+    let elo = -400.0 * (1.0 / score_rate - 1.0).log10();
+    format!("{:+.1}", elo)
+}
+
+fn print_usage() {
+    println!("Reversi Arena Match Runner");
+    println!();
+    println!("Usage: arena [OPTIONS]");
+    println!();
+    println!("Options:");
+    println!("  --p1 <AGENT>           Player 1 agent (default: v0)");
+    println!("  --p2 <AGENT>           Player 2 agent (default: random)");
+    println!("  --games <N>            Total games to play (default: 200; rounded up to even pairs)");
+    println!("  --opening-plies <K>    Random opening plies per pair (default: 4)");
+    println!("  --seed <SEED>          RNG seed (default: 42)");
+    println!("  --threads <T>          Worker threads (default: available CPU parallelism)");
+    println!("  -h, --help             Show this help message");
+}
+
+fn parse_args() -> Result<Option<ArenaConfig>, String> {
+    let mut cfg = ArenaConfig::default();
+    let mut args = env::args().skip(1);
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(None);
+            }
+            "--p1" => {
+                let val = args.next().ok_or("Missing value for --p1")?;
+                cfg.p1 = AgentSpec::parse(&val)?;
+            }
+            "--p2" => {
+                let val = args.next().ok_or("Missing value for --p2")?;
+                cfg.p2 = AgentSpec::parse(&val)?;
+            }
+            "--games" => {
+                let val = args.next().ok_or("Missing value for --games")?;
+                cfg.games = val.parse().map_err(|_| format!("Invalid --games '{}'", val))?;
+                if cfg.games == 0 {
+                    return Err("--games must be >= 1".to_string());
+                }
+            }
+            "--opening-plies" => {
+                let val = args.next().ok_or("Missing value for --opening-plies")?;
+                cfg.opening_plies = val
+                    .parse()
+                    .map_err(|_| format!("Invalid --opening-plies '{}'", val))?;
+            }
+            "--seed" => {
+                let val = args.next().ok_or("Missing value for --seed")?;
+                cfg.seed = val.parse().map_err(|_| format!("Invalid --seed '{}'", val))?;
+            }
+            "--threads" => {
+                let val = args.next().ok_or("Missing value for --threads")?;
+                cfg.threads = val
+                    .parse()
+                    .map_err(|_| format!("Invalid --threads '{}'", val))?;
+                if cfg.threads == 0 {
+                    return Err("--threads must be >= 1".to_string());
+                }
+            }
+            other => return Err(format!("Unknown argument '{}'. Use --help for usage.", other)),
+        }
+    }
+
+    Ok(Some(cfg))
+}
+
+fn main() {
+    let cfg = match parse_args() {
+        Ok(Some(c)) => c,
+        Ok(None) => return,
+        Err(err) => {
+            eprintln!("Error: {}", err);
+            std::process::exit(2);
+        }
+    };
+
+    // Play color-swapped pairs so both players get identical openings as White and Black.
+    let pairs = (cfg.games + 1) / 2;
+    let total_games = pairs * 2;
+    let next_pair = AtomicUsize::new(0);
+    let worker_count = cfg.threads.min(pairs).max(1);
+
+    let start = Instant::now();
+
+    let combined = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            handles.push(scope.spawn(|| {
+                let mut local = ArenaStats::default();
+                loop {
+                    let pair_idx = next_pair.fetch_add(1, Ordering::Relaxed);
+                    if pair_idx >= pairs {
+                        break;
+                    }
+
+                    let pair_seed = cfg
+                        .seed
+                        .wrapping_add((pair_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                    let opening = generate_opening(cfg.opening_plies, pair_seed);
+
+                    // Game A: P1 = White, P2 = Black
+                    let (out_a, diff_a, moves_a) = play_single_game(
+                        opening.clone(),
+                        cfg.p1.build(pair_seed ^ 0xA11C_E001),
+                        cfg.p2.build(pair_seed ^ 0xB0B0_E002),
+                    );
+                    record_result(&mut local, Piece::White, out_a, diff_a, moves_a);
+
+                    // Game B: P1 = Black, P2 = White (swapped colors on the same opening)
+                    let (out_b, diff_b, moves_b) = play_single_game(
+                        opening,
+                        cfg.p2.build(pair_seed ^ 0xB0B0_E003),
+                        cfg.p1.build(pair_seed ^ 0xA11C_E004),
+                    );
+                    record_result(&mut local, Piece::Black, out_b, diff_b, moves_b);
+                }
+                local
+            }));
+        }
+
+        let mut total = ArenaStats::default();
+        for handle in handles {
+            total.merge(handle.join().expect("arena worker panicked"));
+        }
+        total
+    });
+
+    let elapsed = start.elapsed().as_secs_f64();
+    let score = (combined.p1_wins as f64 + 0.5 * combined.draws as f64) / total_games as f64;
+    let avg_margin = combined.p1_disc_diff_sum as f64 / total_games as f64;
+    let games_per_sec = total_games as f64 / elapsed.max(1e-9);
+    let ms_per_move = (elapsed * 1000.0) / combined.total_moves.max(1) as f64;
+
+    println!(
+        "Arena: {} (P1) vs {} (P2) | {} games ({} swapped pairs, {} opening plies, {} threads)",
+        cfg.p1.label(),
+        cfg.p2.label(),
+        total_games,
+        pairs,
+        cfg.opening_plies,
+        worker_count
+    );
+    println!(
+        "Result: P1 {}W - {}D - {}L  (score: {:.1}%, Elo: {})",
+        combined.p1_wins,
+        combined.draws,
+        combined.p2_wins,
+        score * 100.0,
+        estimate_elo(score)
+    );
+    println!(
+        "By side: P1 won {}/{} as White, {}/{} as Black | Avg disc margin: {:+.2}",
+        combined.p1_as_white_wins,
+        pairs,
+        combined.p1_as_black_wins,
+        pairs,
+        avg_margin
+    );
+    println!(
+        "Speed: {:.2}s wall ({:.1} games/s, {} moves, {:.3} ms/move wall)",
+        elapsed, games_per_sec, combined.total_moves, ms_per_move
+    );
+}

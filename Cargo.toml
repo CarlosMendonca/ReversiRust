@@ -4,4 +4,10 @@ members = [
     "crates/reversi-core",
     "crates/reversi-ai",
     "crates/reversi-cli",
+    "crates/reversi-bench",
+]
+default-members = [
+    "crates/reversi-core",
+    "crates/reversi-ai",
+    "crates/reversi-cli",
 ]

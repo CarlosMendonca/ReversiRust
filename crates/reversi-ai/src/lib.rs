@@ -1,8 +1,12 @@
+pub mod bitboard;
+pub mod random;
 mod rng;
 pub mod v0_heuristic;
 
 use reversi_core::{Coord, Game};
 
+pub use bitboard::BitboardState;
+pub use random::RandomAi;
 pub use v0_heuristic::V0HeuristicAi;
 
 /// Common interface implemented by all pluggable Reversi AI modules.

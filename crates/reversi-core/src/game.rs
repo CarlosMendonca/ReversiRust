@@ -60,6 +60,7 @@ impl Score {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Game {
     board: Board,
     current_turn: Turn,
@@ -79,6 +80,44 @@ impl Game {
         
         // Advance to next turn knows how to handle a new game
         game.advance_to_next_turn();
+        game
+    }
+
+    pub fn from_board(board: Board, next_player: Piece) -> Game {
+        let mut black = 0;
+        let mut white = 0;
+        for row in board.rows() {
+            for square in row {
+                match square {
+                    BoardSquare::Played(Piece::Black) => black += 1,
+                    BoardSquare::Played(Piece::White) => white += 1,
+                    BoardSquare::Unplayed | BoardSquare::OutOfBounds => {}
+                }
+            }
+        }
+
+        let mut game = Game {
+            board,
+            current_turn: Turn {
+                player: next_player,
+                valid_moves: Vec::new(),
+            },
+            state: GameState::New,
+            score: Score::new(black, white),
+        };
+
+        game.advance_to_next_turn();
+        if game.current_turn_has_valid_moves() {
+            return game;
+        }
+
+        game.state = GameState::PlayedAndPassed;
+        game.advance_to_next_turn();
+        if game.current_turn_has_valid_moves() {
+            return game;
+        }
+
+        game.state = GameState::GameOver;
         game
     }
 
@@ -537,5 +576,39 @@ mod tests {
 
         assert_eq!(game.state(), GameState::GameOver);
         assert_eq!(game.outcome(), Some(GameOutcome::Winner(Piece::White)));
+    }
+
+    #[test]
+    fn from_board_calculates_scores_passes_and_game_over() {
+        use crate::board::Board;
+
+        // Board where (0,0)=W and (0,1)=B:
+        // - White can play (0,2), capturing (0,1).
+        // - Black has NO legal move because White sits in corner (0,0).
+        let mut grid = [[None; 8]; 8];
+        grid[0][0] = Some(Piece::White);
+        grid[0][1] = Some(Piece::Black);
+        let board = Board::from_pieces(grid);
+
+        // Starting with White: White has a valid move at (0,2)
+        let game = Game::from_board(board.clone(), Piece::White);
+        assert_eq!(game.state(), GameState::New);
+        assert_eq!(game.current_turn().player, Piece::White);
+        assert_eq!(game.score().for_player(Piece::Black), 1);
+        assert_eq!(game.score().for_player(Piece::White), 1);
+        assert_eq!(game.current_turn().valid_moves.len(), 1);
+        assert_eq!(*game.current_turn().valid_moves[0].coord(), Coord::from((0, 2)));
+
+        // Starting with Black: Black has no move, so turn passes to White
+        let passed = Game::from_board(board, Piece::Black);
+        assert_eq!(passed.state(), GameState::PlayedAndPassed);
+        assert_eq!(passed.current_turn().player, Piece::White);
+
+        // Board where neither player has a move -> GameOver
+        let mut over_grid = [[None; 8]; 8];
+        over_grid[0][0] = Some(Piece::White);
+        let over = Game::from_board(Board::from_pieces(over_grid), Piece::White);
+        assert_eq!(over.state(), GameState::GameOver);
+        assert_eq!(over.outcome(), Some(GameOutcome::Winner(Piece::White)));
     }
 }

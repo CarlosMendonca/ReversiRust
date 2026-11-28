@@ -2,5 +2,6 @@
 resolver = "2"
 members = [
     "crates/reversi-core",
+    "crates/reversi-ai",
     "crates/reversi-cli",
 ]

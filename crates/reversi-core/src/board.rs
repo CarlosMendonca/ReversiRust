@@ -24,6 +24,22 @@ impl Board {
         board
     }
 
+    pub fn from_pieces(pieces: [[Option<Piece>; Board::BOARD_SIZE]; Board::BOARD_SIZE]) -> Board {
+        let mut board = Board {
+            squares: Array2D::filled_with(BoardSquare::Unplayed, Board::BOARD_SIZE, Board::BOARD_SIZE),
+        };
+
+        for (row_idx, row) in pieces.iter().enumerate() {
+            for (col_idx, cell) in row.iter().enumerate() {
+                if let Some(piece) = cell {
+                    board.squares[(row_idx, col_idx)] = BoardSquare::Played(*piece);
+                }
+            }
+        }
+
+        board
+    }
+
     pub fn size(&self) -> usize {
         Board::BOARD_SIZE
     }

@@ -1,13 +1,14 @@
 use std::fmt::Write as _;
 use std::io::{self, BufRead, Write};
 
+use reversi_ai::{AiKind, AiPlayer};
 use reversi_core::{Board, BoardSquare, Coord, Game, GameOutcome, GameState, Piece};
 
 const CLEAR_SCREEN_AND_HOME: &str = "\x1B[2J\x1B[H";
 const RESET: &str = "\x1B[0m";
-const FG_GRID: &str = "\x1B[2m";       // Subtle dim grid lines
-const FG_WHITE: &str = "\x1B[97m";     // Crisp white hollow disc
-const FG_BLACK: &str = "\x1B[36m";     // Subtle cyan filled disc
+const FG_GRID: &str = "\x1B[2m";        // Subtle dim grid lines
+const FG_WHITE: &str = "\x1B[97m";      // Crisp white hollow disc
+const FG_BLACK: &str = "\x1B[36m";      // Subtle cyan filled disc
 const FG_LEGAL_MOVE: &str = "\x1B[33m"; // Subtle amber legal-move dot
 const FG_LAST_MOVE: &str = "\x1B[33m";  // Subtle amber brackets for last move
 
@@ -22,6 +23,88 @@ const BOT_BORDER: &str = "└───┴───┴───┴───┴─
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParseCoordError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayerSpec {
+    Human,
+    Ai(AiKind),
+}
+
+impl Default for PlayerSpec {
+    fn default() -> Self {
+        PlayerSpec::Human
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CliConfig {
+    pub white: PlayerSpec,
+    pub black: PlayerSpec,
+}
+
+enum PlayerController {
+    Human,
+    Ai(Box<dyn AiPlayer>),
+}
+
+impl PlayerController {
+    fn from_spec(spec: PlayerSpec) -> Self {
+        match spec {
+            PlayerSpec::Human => PlayerController::Human,
+            PlayerSpec::Ai(kind) => PlayerController::Ai(kind.build()),
+        }
+    }
+
+    fn is_ai(&self) -> bool {
+        matches!(self, PlayerController::Ai(_))
+    }
+
+    fn label(&self) -> &str {
+        match self {
+            PlayerController::Human => "Human",
+            PlayerController::Ai(ai) => ai.name(),
+        }
+    }
+}
+
+struct Controllers {
+    white: PlayerController,
+    black: PlayerController,
+}
+
+impl Controllers {
+    fn from_config(config: CliConfig) -> Self {
+        Self {
+            white: PlayerController::from_spec(config.white),
+            black: PlayerController::from_spec(config.black),
+        }
+    }
+
+    fn get(&self, piece: Piece) -> &PlayerController {
+        match piece {
+            Piece::White => &self.white,
+            Piece::Black => &self.black,
+        }
+    }
+
+    fn get_mut(&mut self, piece: Piece) -> &mut PlayerController {
+        match piece {
+            Piece::White => &mut self.white,
+            Piece::Black => &mut self.black,
+        }
+    }
+
+    fn set(&mut self, piece: Piece, controller: PlayerController) {
+        match piece {
+            Piece::White => self.white = controller,
+            Piece::Black => self.black = controller,
+        }
+    }
+
+    fn both_ai(&self) -> bool {
+        self.white.is_ai() && self.black.is_ai()
+    }
+}
 
 pub fn parse_coord(s: &str) -> Result<Coord, ParseCoordError> {
     let trimmed = s.trim();
@@ -166,9 +249,52 @@ pub fn format_status_line(game: &Game) -> String {
     }
 }
 
+fn format_players_line(controllers: &Controllers) -> String {
+    format!(
+        "Players: W={} | B={}",
+        controllers.white.label(),
+        controllers.black.label()
+    )
+}
+
+fn available_ai_ids() -> String {
+    AiKind::ALL
+        .iter()
+        .map(|k| k.id())
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+fn format_ai_catalog() -> String {
+    let mut out = String::from("Available AIs:");
+    for &kind in AiKind::ALL {
+        let _ = write!(
+            out,
+            "\n  {} - {}: {}",
+            kind.id(),
+            kind.name(),
+            kind.description()
+        );
+    }
+    let _ = write!(
+        out,
+        "\nUsage: ai <w|b|both> <human|{}>",
+        available_ai_ids()
+    );
+    out
+}
+
+fn format_help_message() -> String {
+    format!(
+        "Commands: <A1-H8> play move | ai (list AIs) | ai <w|b|both> <human|{}> | hint [ai] | new | q (quit)",
+        available_ai_ids()
+    )
+}
+
 fn render<W: Write>(
     out: &mut W,
     game: &Game,
+    controllers: &Controllers,
     last_move: Option<Coord>,
     status_message: Option<&str>,
 ) -> io::Result<()> {
@@ -189,38 +315,231 @@ fn render<W: Write>(
 
     write!(
         out,
-        "{}{}{}{}\n",
+        "{}{}{}{}\n{}\n",
         CLEAR_SCREEN_AND_HOME,
         format_board(game.board(), &legal_moves, last_move),
         format_status_line(game),
-        last_move_suffix
+        last_move_suffix,
+        format_players_line(controllers),
     )?;
 
-    if game.state() != GameState::GameOver {
+    if game.state() == GameState::GameOver {
+        if let Some(msg) = status_message {
+            writeln!(out, "{}", msg)?;
+        }
+    } else {
         match status_message {
             Some(msg) => writeln!(out, "{}", msg)?,
             None => writeln!(out)?,
         }
-        write!(out, "Enter move (e.g. C4) or 'q' to quit: ")?;
+
+        if controllers.both_ai() {
+            let active = game.current_turn().player;
+            let ai_label = controllers.get(active).label();
+            write!(
+                out,
+                "AI turn ({} - {}). Enter to step, 'run' to finish, 'ai ...' to change, or 'q' to quit: ",
+                piece_name(active),
+                ai_label
+            )?;
+        } else {
+            write!(
+                out,
+                "Enter move (e.g. C4), 'ai', 'hint', 'new', or 'q' to quit: "
+            )?;
+        }
     }
 
     out.flush()
 }
 
-pub fn run() -> io::Result<()> {
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    run_with_io(stdin.lock(), stdout.lock())
+fn play_single_ai_turn(
+    game: &mut Game,
+    controllers: &mut Controllers,
+    last_move: &mut Option<Coord>,
+) -> Option<String> {
+    if game.state() == GameState::GameOver {
+        return None;
+    }
+
+    let player = game.current_turn().player;
+    let (ai_id, chosen) = match controllers.get_mut(player) {
+        PlayerController::Ai(ai) => (ai.id(), ai.choose_move(game)?),
+        PlayerController::Human => return None,
+    };
+
+    if game.try_play(chosen).is_err() {
+        return Some(format!(
+            "{} ({}) produced an invalid move ({}).",
+            piece_name(player),
+            ai_id,
+            format_coord(chosen)
+        ));
+    }
+
+    *last_move = Some(chosen);
+    let coord_str = format_coord(chosen);
+    if game.state() == GameState::PlayedAndPassed {
+        Some(format!(
+            "{} ({}) played {} ({} passed).",
+            piece_name(player),
+            ai_id,
+            coord_str,
+            piece_name(player.opponent())
+        ))
+    } else {
+        Some(format!(
+            "{} ({}) played {}.",
+            piece_name(player),
+            ai_id,
+            coord_str
+        ))
+    }
 }
 
-pub fn run_with_io<R: BufRead, W: Write>(mut input: R, mut output: W) -> io::Result<()> {
+fn parse_target_spec(arg: &str) -> Result<PlayerSpec, String> {
+    if arg.eq_ignore_ascii_case("human")
+        || arg.eq_ignore_ascii_case("h")
+        || arg.eq_ignore_ascii_case("off")
+        || arg.eq_ignore_ascii_case("none")
+    {
+        return Ok(PlayerSpec::Human);
+    }
+
+    AiKind::from_id(arg).map(PlayerSpec::Ai).ok_or_else(|| {
+        format!(
+            "Unknown AI '{}'. Use 'human' or one of: {}",
+            arg,
+            available_ai_ids()
+        )
+    })
+}
+
+fn handle_ai_command(args: &[&str], controllers: &mut Controllers) -> String {
+    if args.is_empty() {
+        return format_ai_catalog();
+    }
+
+    if args.len() != 2 {
+        return format!(
+            "Usage: ai <w|b|both> <human|{}> (or 'ai' to list available AIs)",
+            available_ai_ids()
+        );
+    }
+
+    let side_arg = args[0];
+    let target_spec = match parse_target_spec(args[1]) {
+        Ok(spec) => spec,
+        Err(err) => return err,
+    };
+
+    let target_label = match target_spec {
+        PlayerSpec::Human => "Human".to_string(),
+        PlayerSpec::Ai(kind) => kind.name().to_string(),
+    };
+
+    if side_arg.eq_ignore_ascii_case("w") || side_arg.eq_ignore_ascii_case("white") {
+        controllers.set(Piece::White, PlayerController::from_spec(target_spec));
+        format!("White is now controlled by {}.", target_label)
+    } else if side_arg.eq_ignore_ascii_case("b") || side_arg.eq_ignore_ascii_case("black") {
+        controllers.set(Piece::Black, PlayerController::from_spec(target_spec));
+        format!("Black is now controlled by {}.", target_label)
+    } else if side_arg.eq_ignore_ascii_case("both") || side_arg.eq_ignore_ascii_case("all") {
+        controllers.set(Piece::White, PlayerController::from_spec(target_spec));
+        controllers.set(Piece::Black, PlayerController::from_spec(target_spec));
+        format!("Both players are now controlled by {}.", target_label)
+    } else {
+        format!(
+            "Unknown side '{}'. Use 'w', 'b', or 'both'. Usage: ai <w|b|both> <human|{}>",
+            side_arg,
+            available_ai_ids()
+        )
+    }
+}
+
+fn handle_hint_command(args: &[&str], game: &Game) -> String {
+    let kind = match args {
+        [] => AiKind::ALL[0],
+        [id] => match AiKind::from_id(id) {
+            Some(k) => k,
+            None => {
+                return format!(
+                    "Unknown AI '{}'. Available AIs: {}",
+                    id,
+                    available_ai_ids()
+                )
+            }
+        },
+        _ => return format!("Usage: hint [{}]", available_ai_ids()),
+    };
+
+    let mut ai = kind.build();
+    match ai.choose_move(game) {
+        Some(coord) => format!("Hint ({}): try {}.", ai.id(), format_coord(coord)),
+        None => "No valid moves available.".to_string(),
+    }
+}
+
+#[allow(dead_code)]
+pub fn run() -> io::Result<()> {
+    run_with_config(CliConfig::default())
+}
+
+pub fn run_with_config(config: CliConfig) -> io::Result<()> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    run_with_config_and_io(config, stdin.lock(), stdout.lock())
+}
+
+#[allow(dead_code)]
+pub fn run_with_io<R: BufRead, W: Write>(input: R, output: W) -> io::Result<()> {
+    run_with_config_and_io(CliConfig::default(), input, output)
+}
+
+pub fn run_with_config_and_io<R: BufRead, W: Write>(
+    config: CliConfig,
+    mut input: R,
+    mut output: W,
+) -> io::Result<()> {
     let mut game = Game::new();
+    let mut controllers = Controllers::from_config(config);
     let mut last_move: Option<Coord> = None;
     let mut status_message: Option<String> = None;
+    let mut auto_run_ai_vs_ai = false;
     let mut line = String::new();
 
     loop {
-        render(&mut output, &game, last_move, status_message.as_deref())?;
+        if game.state() != GameState::GameOver {
+            let should_auto_play = controllers.get(game.current_turn().player).is_ai()
+                && (!controllers.both_ai() || auto_run_ai_vs_ai);
+
+            if should_auto_play {
+                let mut notes: Vec<String> = Vec::new();
+                while game.state() != GameState::GameOver
+                    && controllers.get(game.current_turn().player).is_ai()
+                    && (!controllers.both_ai() || auto_run_ai_vs_ai)
+                {
+                    if let Some(note) =
+                        play_single_ai_turn(&mut game, &mut controllers, &mut last_move)
+                    {
+                        notes.push(note);
+                    } else {
+                        break;
+                    }
+                }
+                if !notes.is_empty() {
+                    status_message = Some(notes.join(" "));
+                }
+            }
+        }
+
+        render(
+            &mut output,
+            &game,
+            &controllers,
+            last_move,
+            status_message.as_deref(),
+        )?;
 
         if game.state() == GameState::GameOver {
             break;
@@ -232,8 +551,55 @@ pub fn run_with_io<R: BufRead, W: Write>(mut input: R, mut output: W) -> io::Res
         }
 
         let trimmed = line.trim();
-        if trimmed.eq_ignore_ascii_case("q") || trimmed.eq_ignore_ascii_case("quit") {
-            break;
+
+        if controllers.both_ai() && trimmed.is_empty() {
+            status_message = play_single_ai_turn(&mut game, &mut controllers, &mut last_move);
+            continue;
+        }
+
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if let Some((&cmd, args)) = parts.split_first() {
+            if cmd.eq_ignore_ascii_case("q") || cmd.eq_ignore_ascii_case("quit") {
+                break;
+            }
+            if controllers.both_ai() && cmd.eq_ignore_ascii_case("run") && args.is_empty() {
+                auto_run_ai_vs_ai = true;
+                continue;
+            }
+            if (cmd.eq_ignore_ascii_case("new") || cmd.eq_ignore_ascii_case("restart"))
+                && args.is_empty()
+            {
+                game = Game::new();
+                last_move = None;
+                auto_run_ai_vs_ai = false;
+                status_message = Some("Started a new game.".to_string());
+                continue;
+            }
+            if (cmd.eq_ignore_ascii_case("help") || cmd == "?") && args.is_empty() {
+                status_message = Some(format_help_message());
+                continue;
+            }
+            if cmd.eq_ignore_ascii_case("ai") {
+                let msg = handle_ai_command(args, &mut controllers);
+                if !controllers.both_ai() {
+                    auto_run_ai_vs_ai = false;
+                }
+                status_message = Some(msg);
+                continue;
+            }
+            if cmd.eq_ignore_ascii_case("hint") {
+                status_message = Some(handle_hint_command(args, &game));
+                continue;
+            }
+        }
+
+        if controllers.both_ai() {
+            status_message = Some(format!(
+                "Invalid command '{}'. Press Enter to step, 'run' to finish, 'ai <w|b|both> <human|{}>', or 'q' to quit.",
+                trimmed,
+                available_ai_ids()
+            ));
+            continue;
         }
 
         match parse_coord(trimmed) {
@@ -261,7 +627,7 @@ pub fn run_with_io<R: BufRead, W: Write>(mut input: R, mut output: W) -> io::Res
             },
             Err(_) => {
                 status_message = Some(format!(
-                    "Invalid input '{}'. Enter a square like C4 (A1-H8), or 'q' to quit.",
+                    "Invalid input '{}'. Enter a square like C4 (A1-H8), 'ai', 'help', or 'q' to quit.",
                     trimmed
                 ));
             }
@@ -398,5 +764,86 @@ mod tests {
             wb, wb, bb
         )));
         assert!(frames[3].contains(']'));
+    }
+
+    #[test]
+    fn can_enable_and_disable_ai_mid_game() {
+        let input = Cursor::new("ai b v0\nC4\nai b human\nq\n");
+        let mut output = Vec::new();
+
+        run_with_io(input, &mut output).unwrap();
+
+        let rendered = String::from_utf8(output).unwrap();
+        let frames: Vec<&str> = rendered.split(CLEAR_SCREEN_AND_HOME).skip(1).collect();
+        let wb = piece_badge(Piece::White);
+        let bb = piece_badge(Piece::Black);
+
+        assert_eq!(frames.len(), 4);
+        assert!(frames[0].contains("Players: W=Human | B=Human"));
+        assert!(frames[1].contains("Players: W=Human | B=v0 (Pothelo Heuristic)"));
+        assert!(frames[1].contains(&format!("Turn: {} White", wb)));
+        assert!(frames[2].contains("Black (v0) played"));
+        assert!(frames[2].contains(&format!("Turn: {} White | Score: {} 3 - {} 3 | Last: ", wb, wb, bb)));
+        assert!(frames[2].contains(']'));
+        assert!(frames[3].contains("Players: W=Human | B=Human"));
+    }
+
+    #[test]
+    fn assigning_ai_to_active_player_immediately_plays_its_turn() {
+        let input = Cursor::new("ai w v0\nq\n");
+        let mut output = Vec::new();
+
+        run_with_io(input, &mut output).unwrap();
+
+        let rendered = String::from_utf8(output).unwrap();
+        let frames: Vec<&str> = rendered.split(CLEAR_SCREEN_AND_HOME).skip(1).collect();
+        let wb = piece_badge(Piece::White);
+        let bb = piece_badge(Piece::Black);
+
+        assert_eq!(frames.len(), 2);
+        assert!(frames[0].contains(&format!("Turn: {} White | Score: {} 2 - {} 2", wb, wb, bb)));
+        assert!(frames[1].contains("Players: W=v0 (Pothelo Heuristic) | B=Human"));
+        assert!(frames[1].contains("White (v0) played"));
+        assert!(frames[1].contains(&format!("Turn: {} Black | Score: {} 4 - {} 1 | Last: ", bb, wb, bb)));
+        assert!(frames[1].contains(']'));
+    }
+
+    #[test]
+    fn ai_vs_ai_can_step_and_run_to_game_over() {
+        let config = CliConfig {
+            white: PlayerSpec::Ai(AiKind::V0Heuristic),
+            black: PlayerSpec::Ai(AiKind::V0Heuristic),
+        };
+        let input = Cursor::new("\nrun\n");
+        let mut output = Vec::new();
+
+        run_with_config_and_io(config, input, &mut output).unwrap();
+
+        let rendered = String::from_utf8(output).unwrap();
+        let frames: Vec<&str> = rendered.split(CLEAR_SCREEN_AND_HOME).skip(1).collect();
+        let wb = piece_badge(Piece::White);
+        let bb = piece_badge(Piece::Black);
+
+        assert_eq!(frames.len(), 3);
+        assert!(frames[0].contains(&format!("Turn: {} White | Score: {} 2 - {} 2", wb, wb, bb)));
+        assert!(frames[1].contains("White (v0) played"));
+        assert!(frames[1].contains(&format!("Turn: {} Black | Score: {} 4 - {} 1 | Last: ", bb, wb, bb)));
+        assert!(frames[2].contains("Game Over!"));
+    }
+
+    #[test]
+    fn lists_ais_and_provides_hint() {
+        let input = Cursor::new("ai\nhint\nq\n");
+        let mut output = Vec::new();
+
+        run_with_io(input, &mut output).unwrap();
+
+        let rendered = String::from_utf8(output).unwrap();
+        let frames: Vec<&str> = rendered.split(CLEAR_SCREEN_AND_HOME).skip(1).collect();
+
+        assert_eq!(frames.len(), 3);
+        assert!(frames[1].contains("Available AIs:"));
+        assert!(frames[1].contains("v0 - v0 (Pothelo Heuristic)"));
+        assert!(frames[2].contains("Hint (v0): try "));
     }
 }

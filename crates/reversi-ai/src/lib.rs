@@ -1,21 +1,25 @@
 pub mod bitboard;
 pub mod eval;
+pub mod patterns;
 pub mod random;
 mod rng;
 pub mod search;
 pub mod v0_heuristic;
 pub mod v1_negamax;
 pub mod v2_texel;
+pub mod v3_patterns;
 
 use reversi_core::{Coord, Game};
 
 pub use bitboard::BitboardState;
-pub use eval::EvalWeights;
+pub use eval::{EvalWeights, Evaluator};
+pub use patterns::PatternEvaluator;
 pub use random::RandomAi;
 pub use search::{SearchConfig, SearchResult, Searcher};
 pub use v0_heuristic::V0HeuristicAi;
 pub use v1_negamax::V1NegamaxAi;
 pub use v2_texel::V2TexelAi;
+pub use v3_patterns::V3PatternsAi;
 
 /// Optional per-move search telemetry reported by search-based AIs.
 #[derive(Debug, Clone, Copy, Default)]
@@ -48,33 +52,46 @@ pub trait AiPlayer {
 /// Registry of available AI implementations that can be selected before or during a game.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AiKind {
+    Random,
     V0Heuristic,
     V1Negamax,
     V2Texel,
+    V3Patterns,
 }
 
 impl AiKind {
-    /// All registered AI modules, in version order.
-    pub const ALL: &'static [AiKind] = &[AiKind::V0Heuristic, AiKind::V1Negamax, AiKind::V2Texel];
+    /// All registered AI modules, ordered from baseline to strongest.
+    pub const ALL: &'static [AiKind] = &[
+        AiKind::Random,
+        AiKind::V0Heuristic,
+        AiKind::V1Negamax,
+        AiKind::V2Texel,
+        AiKind::V3Patterns,
+    ];
 
     pub fn id(self) -> &'static str {
         match self {
+            AiKind::Random => "random",
             AiKind::V0Heuristic => "v0",
             AiKind::V1Negamax => "v1",
             AiKind::V2Texel => "v2",
+            AiKind::V3Patterns => "v3",
         }
     }
 
     pub fn name(self) -> &'static str {
         match self {
+            AiKind::Random => "Random",
             AiKind::V0Heuristic => "v0 (Pothelo Heuristic)",
             AiKind::V1Negamax => "v1 (Bitboard Negamax)",
             AiKind::V2Texel => "v2 (Texel-Tuned Negamax)",
+            AiKind::V3Patterns => "v3 (Pattern-Table Negamax)",
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
+            AiKind::Random => "Uniformly random legal move baseline",
             AiKind::V0Heuristic => {
                 "1-ply positional weights + opponent opportunity minimization (bug-fixed 2002 C heuristic)"
             }
@@ -83,6 +100,9 @@ impl AiKind {
             }
             AiKind::V2Texel => {
                 "Bitboard Negamax + Alpha-Beta + TT + exact endgame solver (Texel-tuned weights)"
+            }
+            AiKind::V3Patterns => {
+                "Bitboard Negamax + Alpha-Beta + TT + exact endgame solver (Logistello/Edax pattern tables)"
             }
         }
     }
@@ -97,25 +117,31 @@ impl AiKind {
 
     pub fn build(self) -> Box<dyn AiPlayer> {
         match self {
+            AiKind::Random => Box::new(RandomAi::new()),
             AiKind::V0Heuristic => Box::new(V0HeuristicAi::new()),
             AiKind::V1Negamax => Box::new(V1NegamaxAi::new()),
             AiKind::V2Texel => Box::new(V2TexelAi::new()),
+            AiKind::V3Patterns => Box::new(V3PatternsAi::new()),
         }
     }
 
     pub fn build_with_seed(self, seed: u64) -> Box<dyn AiPlayer> {
         match self {
+            AiKind::Random => Box::new(RandomAi::with_seed(seed)),
             AiKind::V0Heuristic => Box::new(V0HeuristicAi::with_seed(seed)),
             AiKind::V1Negamax => Box::new(V1NegamaxAi::new()),
             AiKind::V2Texel => Box::new(V2TexelAi::new()),
+            AiKind::V3Patterns => Box::new(V3PatternsAi::new()),
         }
     }
 
     pub fn build_with_search_config(self, seed: u64, config: SearchConfig) -> Box<dyn AiPlayer> {
         match self {
+            AiKind::Random => Box::new(RandomAi::with_seed(seed)),
             AiKind::V0Heuristic => Box::new(V0HeuristicAi::with_seed(seed)),
             AiKind::V1Negamax => Box::new(V1NegamaxAi::with_config(config)),
             AiKind::V2Texel => Box::new(V2TexelAi::with_config(config)),
+            AiKind::V3Patterns => Box::new(V3PatternsAi::with_config(config)),
         }
     }
 }

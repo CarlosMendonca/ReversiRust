@@ -3,47 +3,20 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use reversi_ai::{AiKind, AiPlayer, RandomAi, SearchConfig};
+use reversi_ai::{AiKind, AiPlayer, SearchConfig};
 use reversi_core::{Game, GameOutcome, GameState, Piece};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AgentSpec {
-    Random,
-    Registered(AiKind),
-}
-
-impl AgentSpec {
-    fn parse(s: &str) -> Result<Self, String> {
-        if s.eq_ignore_ascii_case("random") {
-            return Ok(AgentSpec::Random);
-        }
-        AiKind::from_id(s)
-            .map(AgentSpec::Registered)
-            .ok_or_else(|| {
-                let mut ids: Vec<&str> = vec!["random"];
-                ids.extend(AiKind::ALL.iter().map(|k| k.id()));
-                format!("Unknown agent '{}'. Available: {}", s, ids.join(", "))
-            })
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            AgentSpec::Random => "random",
-            AgentSpec::Registered(kind) => kind.id(),
-        }
-    }
-
-    fn build(self, seed: u64, search_cfg: SearchConfig) -> Box<dyn AiPlayer> {
-        match self {
-            AgentSpec::Random => Box::new(RandomAi::with_seed(seed)),
-            AgentSpec::Registered(kind) => kind.build_with_search_config(seed, search_cfg),
-        }
-    }
+fn parse_agent(s: &str) -> Result<AiKind, String> {
+    AiKind::from_id(s).ok_or_else(|| {
+        let ids: Vec<&str> = AiKind::ALL.iter().map(|k| k.id()).collect();
+        format!("Unknown agent '{}'. Available: {}", s, ids.join(", "))
+    })
 }
 
 struct ArenaConfig {
-    p1: AgentSpec,
-    p2: AgentSpec,
+    p1: AiKind,
+    p2: AiKind,
+    round_robin: bool,
     games: usize,
     opening_plies: usize,
     seed: u64,
@@ -57,8 +30,9 @@ impl Default for ArenaConfig {
             .map(|n| n.get())
             .unwrap_or(1);
         Self {
-            p1: AgentSpec::Registered(AiKind::V0Heuristic),
-            p2: AgentSpec::Random,
+            p1: AiKind::V0Heuristic,
+            p2: AiKind::Random,
+            round_robin: false,
             games: 200,
             opening_plies: 4,
             seed: 42,
@@ -268,7 +242,8 @@ fn print_usage() {
     println!("Options:");
     println!("  --p1 <AGENT>           Player 1 agent (default: v0)");
     println!("  --p2 <AGENT>           Player 2 agent (default: random)");
-    println!("  --games <N>            Total games to play (default: 200; rounded up to even pairs)");
+    println!("  --round-robin          Play all registered AIs against each other and print a 2D table");
+    println!("  --games <N>            Total games per matchup (default: 200; rounded up to even pairs)");
     println!("  --opening-plies <K>    Random opening plies per pair (default: 4)");
     println!("  --depth <D>            Max search depth for search-based AIs (default: 6)");
     println!("  --time-ms <MS>         Optional per-move time limit in ms (default: none/fixed depth)");
@@ -290,11 +265,14 @@ fn parse_args() -> Result<Option<ArenaConfig>, String> {
             }
             "--p1" => {
                 let val = args.next().ok_or("Missing value for --p1")?;
-                cfg.p1 = AgentSpec::parse(&val)?;
+                cfg.p1 = parse_agent(&val)?;
             }
             "--p2" => {
                 let val = args.next().ok_or("Missing value for --p2")?;
-                cfg.p2 = AgentSpec::parse(&val)?;
+                cfg.p2 = parse_agent(&val)?;
+            }
+            "--round-robin" => {
+                cfg.round_robin = true;
             }
             "--games" => {
                 let val = args.next().ok_or("Missing value for --games")?;
@@ -357,16 +335,7 @@ fn parse_args() -> Result<Option<ArenaConfig>, String> {
     Ok(Some(cfg))
 }
 
-fn main() {
-    let cfg = match parse_args() {
-        Ok(Some(c)) => c,
-        Ok(None) => return,
-        Err(err) => {
-            eprintln!("Error: {}", err);
-            std::process::exit(2);
-        }
-    };
-
+fn run_match(cfg: &ArenaConfig, p1: AiKind, p2: AiKind, match_seed: u64) -> (ArenaStats, usize, f64) {
     let pairs = (cfg.games + 1) / 2;
     let total_games = pairs * 2;
     let next_pair = AtomicUsize::new(0);
@@ -377,24 +346,24 @@ fn main() {
     let combined = thread::scope(|scope| {
         let mut handles = Vec::with_capacity(worker_count);
         for _ in 0..worker_count {
-            handles.push(scope.spawn(|| {
+            let next_pair_ref = &next_pair;
+            handles.push(scope.spawn(move || {
                 let mut local = ArenaStats::default();
                 loop {
-                    let pair_idx = next_pair.fetch_add(1, Ordering::Relaxed);
+                    let pair_idx = next_pair_ref.fetch_add(1, Ordering::Relaxed);
                     if pair_idx >= pairs {
                         break;
                     }
 
-                    let pair_seed = cfg
-                        .seed
+                    let pair_seed = match_seed
                         .wrapping_add((pair_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
                     let opening = generate_opening(cfg.opening_plies, pair_seed);
 
                     // Game A: P1 = White, P2 = Black
                     let (out_a, diff_a, moves_a) = play_single_game(
                         opening.clone(),
-                        cfg.p1.build(pair_seed ^ 0xA11C_E001, cfg.search),
-                        cfg.p2.build(pair_seed ^ 0xB0B0_E002, cfg.search),
+                        p1.build_with_search_config(pair_seed ^ 0xA11C_E001, cfg.search),
+                        p2.build_with_search_config(pair_seed ^ 0xB0B0_E002, cfg.search),
                         &mut local.p1_tel,
                         &mut local.p2_tel,
                     );
@@ -403,8 +372,8 @@ fn main() {
                     // Game B: P1 = Black, P2 = White (swapped colors)
                     let (out_b, diff_b, moves_b) = play_single_game(
                         opening,
-                        cfg.p2.build(pair_seed ^ 0xB0B0_E003, cfg.search),
-                        cfg.p1.build(pair_seed ^ 0xA11C_E004, cfg.search),
+                        p2.build_with_search_config(pair_seed ^ 0xB0B0_E003, cfg.search),
+                        p1.build_with_search_config(pair_seed ^ 0xA11C_E004, cfg.search),
                         &mut local.p2_tel,
                         &mut local.p1_tel,
                     );
@@ -421,7 +390,121 @@ fn main() {
         total
     });
 
-    let elapsed = start.elapsed().as_secs_f64();
+    (combined, total_games, start.elapsed().as_secs_f64())
+}
+
+fn run_round_robin(cfg: &ArenaConfig) {
+    let ais = AiKind::ALL;
+    let n = ais.len();
+    let pairs = (cfg.games + 1) / 2;
+    let games_per_match = pairs * 2;
+    let total_start = Instant::now();
+
+    // matrix[i][j] = (wins_for_i, draws, losses_for_i, avg_disc_margin_for_i)
+    let mut matrix: Vec<Vec<Option<(usize, usize, usize, f64)>>> = vec![vec![None; n]; n];
+
+    let mut match_idx = 0u64;
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let match_seed = cfg
+                .seed
+                .wrapping_add(match_idx.wrapping_mul(0xD1B5_4A32_D192_ED03));
+            match_idx += 1;
+
+            let (stats, total_games, elapsed) = run_match(cfg, ais[i], ais[j], match_seed);
+            let margin_i = stats.p1_disc_diff_sum as f64 / total_games as f64;
+            matrix[i][j] = Some((stats.p1_wins, stats.draws, stats.p2_wins, margin_i));
+            matrix[j][i] = Some((stats.p2_wins, stats.draws, stats.p1_wins, -margin_i));
+
+            eprintln!(
+                "Completed {:6} vs {:6}: {:4}W - {:3}D - {:4}L ({:.2}s)",
+                ais[i].id(),
+                ais[j].id(),
+                stats.p1_wins,
+                stats.draws,
+                stats.p2_wins,
+                elapsed
+            );
+        }
+    }
+
+    println!(
+        "\nRound-Robin Crosstable ({} games/pair, {} swapped pairs, {} opening plies, d={}, eg={}, {:.2}s total)\n",
+        games_per_match,
+        pairs,
+        cfg.opening_plies,
+        cfg.search.max_depth,
+        cfg.search.endgame_threshold,
+        total_start.elapsed().as_secs_f64()
+    );
+    println!("Row vs. Column (lower triangle): `W-D-L (Elo)` from the row player's perspective.\n");
+
+    // Header (omit the last AI from columns since the lower triangle has no entries in the last column)
+    let col_count = n.saturating_sub(1);
+    print!("| Row \\ Col |");
+    for ai in &ais[..col_count] {
+        print!(" `{}` |", ai.id());
+    }
+    println!(" Total ({} games) |", (n.saturating_sub(1)) * games_per_match);
+
+    print!("| :--- |");
+    for _ in 0..col_count {
+        print!(" :---: |");
+    }
+    println!(" :---: |");
+
+    for i in 0..n {
+        print!("| **`{}`** |", ais[i].id());
+        let mut total_w = 0usize;
+        let mut total_d = 0usize;
+        let mut total_l = 0usize;
+        for j in 0..n {
+            if let Some((w, d, l, _)) = matrix[i][j] {
+                total_w += w;
+                total_d += d;
+                total_l += l;
+            }
+        }
+        for j in 0..col_count {
+            if j < i {
+                if let Some((w, d, l, _)) = matrix[i][j] {
+                    let rate = (w as f64 + 0.5 * d as f64) / (w + d + l) as f64;
+                    print!(" {}-{}-{} ({}) |", w, d, l, estimate_elo(rate));
+                }
+            } else if j == i {
+                print!(" — |");
+            } else {
+                print!(" |");
+            }
+        }
+        let total_games = (total_w + total_d + total_l).max(1) as f64;
+        let total_pct = 100.0 * (total_w as f64 + 0.5 * total_d as f64) / total_games;
+        println!(
+            " {}-{}-{} ({:.1}%) |",
+            total_w, total_d, total_l, total_pct
+        );
+    }
+}
+
+fn main() {
+    let cfg = match parse_args() {
+        Ok(Some(c)) => c,
+        Ok(None) => return,
+        Err(err) => {
+            eprintln!("Error: {}", err);
+            std::process::exit(2);
+        }
+    };
+
+    if cfg.round_robin {
+        run_round_robin(&cfg);
+        return;
+    }
+
+    let pairs = (cfg.games + 1) / 2;
+    let worker_count = cfg.threads.min(pairs).max(1);
+    let (combined, total_games, elapsed) = run_match(&cfg, cfg.p1, cfg.p2, cfg.seed);
+
     let score = (combined.p1_wins as f64 + 0.5 * combined.draws as f64) / total_games as f64;
     let avg_margin = combined.p1_disc_diff_sum as f64 / total_games as f64;
     let games_per_sec = total_games as f64 / elapsed.max(1e-9);
@@ -429,8 +512,8 @@ fn main() {
 
     println!(
         "Arena: {} (P1) vs {} (P2) | {} games ({} swapped pairs, {} opening plies, {} threads)",
-        cfg.p1.label(),
-        cfg.p2.label(),
+        cfg.p1.id(),
+        cfg.p2.id(),
         total_games,
         pairs,
         cfg.opening_plies,

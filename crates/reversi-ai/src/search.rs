@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use crate::bitboard::{BitIter, BitboardState, CORNERS, C_SQUARES, X_SQUARES};
-use crate::eval::{evaluate_with_moves, EvalWeights, SAFE_EDGES};
+use crate::eval::{EvalWeights, Evaluator, SAFE_EDGES};
 use crate::MoveStats;
 
 const INF: i32 = 10_000_000;
@@ -143,20 +143,20 @@ impl SearchResult {
     }
 }
 
-pub struct Searcher {
+pub struct Searcher<E: Evaluator = EvalWeights> {
     tt: TranspositionTable,
-    weights: EvalWeights,
+    evaluator: E,
     config: SearchConfig,
     nodes: u64,
     deadline: Option<Instant>,
     aborted: bool,
 }
 
-impl Searcher {
-    pub fn new(weights: EvalWeights, config: SearchConfig) -> Self {
+impl<E: Evaluator> Searcher<E> {
+    pub fn new(evaluator: E, config: SearchConfig) -> Self {
         Self {
             tt: TranspositionTable::new(config.tt_bits),
-            weights,
+            evaluator,
             config,
             nodes: 0,
             deadline: None,
@@ -164,8 +164,8 @@ impl Searcher {
         }
     }
 
-    pub fn set_weights(&mut self, weights: EvalWeights) {
-        self.weights = weights;
+    pub fn set_evaluator(&mut self, evaluator: E) {
+        self.evaluator = evaluator;
     }
 
     #[inline(always)]
@@ -410,7 +410,7 @@ impl Searcher {
         }
 
         if depth == 0 {
-            return evaluate_with_moves(&state, legal, &self.weights);
+            return self.evaluator.evaluate(&state, legal);
         }
 
         let mut moves = [0u8; 34];

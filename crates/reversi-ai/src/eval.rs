@@ -10,6 +10,11 @@ pub const SAFE_EDGES: u64 = 0x3C00_8181_8181_003C;
 /// exact endgame scores (`disc_diff * 10_000`).
 pub const MAX_HEURISTIC_SCORE: i32 = 9_000;
 
+/// Fast leaf evaluator interface plugged into `Searcher<E>`.
+pub trait Evaluator {
+    fn evaluate(&self, state: &BitboardState, me_moves: u64) -> i32;
+}
+
 /// Feature indices in the feature vector.
 pub mod feature {
     pub const MOBILITY: usize = 0;
@@ -215,6 +220,13 @@ pub fn evaluate_with_moves(state: &BitboardState, me_moves: u64, weights: &EvalW
 #[inline]
 pub fn evaluate(state: &BitboardState, weights: &EvalWeights) -> i32 {
     evaluate_with_moves(state, state.legal_moves(), weights)
+}
+
+impl Evaluator for EvalWeights {
+    #[inline]
+    fn evaluate(&self, state: &BitboardState, me_moves: u64) -> i32 {
+        evaluate_with_moves(state, me_moves, self)
+    }
 }
 
 #[cfg(test)]

@@ -459,7 +459,7 @@ fn handle_ai_command(args: &[&str], controllers: &mut Controllers) -> String {
 
 fn handle_hint_command(args: &[&str], game: &Game) -> String {
     let kind = match args {
-        [] => AiKind::ALL[0],
+        [] => *AiKind::ALL.last().expect("at least one AI registered"),
         [id] => match AiKind::from_id(id) {
             Some(k) => k,
             None => {
@@ -833,7 +833,7 @@ mod tests {
 
     #[test]
     fn lists_ais_and_provides_hint() {
-        let input = Cursor::new("ai\nhint\nq\n");
+        let input = Cursor::new("ai\nhint\nai b random\nq\n");
         let mut output = Vec::new();
 
         run_with_io(input, &mut output).unwrap();
@@ -841,9 +841,11 @@ mod tests {
         let rendered = String::from_utf8(output).unwrap();
         let frames: Vec<&str> = rendered.split(CLEAR_SCREEN_AND_HOME).skip(1).collect();
 
-        assert_eq!(frames.len(), 3);
+        assert_eq!(frames.len(), 4);
         assert!(frames[1].contains("Available AIs:"));
+        assert!(frames[1].contains("random - Random"));
         assert!(frames[1].contains("v0 - v0 (Pothelo Heuristic)"));
-        assert!(frames[2].contains("Hint (v0): try "));
+        assert!(frames[2].contains("Hint (v3): try "));
+        assert!(frames[3].contains("Players: W=Human | B=Random"));
     }
 }

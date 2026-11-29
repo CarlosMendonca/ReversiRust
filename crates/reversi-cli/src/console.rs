@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 use std::io::{self, BufRead, Write};
 
 use reversi_ai::{AiKind, AiPlayer};
-use reversi_core::{Board, BoardSquare, Coord, Game, GameOutcome, GameState, Piece};
+use reversi_core::{Board, BoardSquare, Coord, Game, GameMode, GameOutcome, GamePhase, Piece, TurnType};
 
 const CLEAR_SCREEN_AND_HOME: &str = "\x1B[2J\x1B[H";
 const RESET: &str = "\x1B[0m";
@@ -38,6 +38,7 @@ impl Default for PlayerSpec {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CliConfig {
+    pub mode: GameMode,
     pub white: PlayerSpec,
     pub black: PlayerSpec,
 }
@@ -215,45 +216,59 @@ pub fn format_board(board: &Board, legal_moves: &[Coord], last_move: Option<Coor
 }
 
 pub fn format_status_line(game: &Game) -> String {
-    let white_score = game.score().for_player(Piece::White);
     let black_score = game.score().for_player(Piece::Black);
-    let white_badge = piece_badge(Piece::White);
+    let white_score = game.score().for_player(Piece::White);
     let black_badge = piece_badge(Piece::Black);
+    let white_badge = piece_badge(Piece::White);
 
-    match game.outcome() {
-        Some(GameOutcome::Winner(winner)) => format!(
+    match game.phase() {
+        GamePhase::GameOver(GameOutcome::Winner(winner)) => format!(
             "Game Over! {} {} wins! | Score: {} {} - {} {}",
             piece_badge(winner),
             piece_name(winner),
-            white_badge,
-            white_score,
             black_badge,
-            black_score
+            black_score,
+            white_badge,
+            white_score
         ),
-        Some(GameOutcome::Tie) => format!(
+        GamePhase::GameOver(GameOutcome::Tie) => format!(
             "Game Over! It's a tie! | Score: {} {} - {} {}",
-            white_badge, white_score, black_badge, black_score
+            black_badge, black_score, white_badge, white_score
         ),
-        None => {
+        GamePhase::OpeningSetup { placed } => {
+            let player = game.current_turn().player;
+            format!(
+                "Setup ({}/4): {} {} | Score: {} {} - {} {}",
+                placed + 1,
+                piece_badge(player),
+                piece_name(player),
+                black_badge,
+                black_score,
+                white_badge,
+                white_score
+            )
+        }
+        GamePhase::Playing(_) => {
             let player = game.current_turn().player;
             format!(
                 "Turn: {} {} | Score: {} {} - {} {}",
                 piece_badge(player),
                 piece_name(player),
-                white_badge,
-                white_score,
                 black_badge,
-                black_score
+                black_score,
+                white_badge,
+                white_score
             )
         }
     }
 }
 
-fn format_players_line(controllers: &Controllers) -> String {
+fn format_info_line(mode: GameMode, controllers: &Controllers) -> String {
     format!(
-        "Players: W={} | B={}",
-        controllers.white.label(),
-        controllers.black.label()
+        "Mode: {} | Players: B={} | W={}",
+        mode.name(),
+        controllers.black.label(),
+        controllers.white.label()
     )
 }
 
@@ -286,7 +301,7 @@ fn format_ai_catalog() -> String {
 
 fn format_help_message() -> String {
     format!(
-        "Commands: <A1-H8> play move | ai (list AIs) | ai <w|b|both> <human|{}> | hint [ai] | new | q (quit)",
+        "Commands: <A1-H8> play move | ai (list AIs) | ai <w|b|both> <human|{}> | hint [ai] | new [ollehto|reversi] | q (quit)",
         available_ai_ids()
     )
 }
@@ -298,7 +313,7 @@ fn render<W: Write>(
     last_move: Option<Coord>,
     status_message: Option<&str>,
 ) -> io::Result<()> {
-    let legal_moves: Vec<Coord> = if game.state() == GameState::GameOver {
+    let legal_moves: Vec<Coord> = if game.is_game_over() {
         Vec::new()
     } else {
         game.current_turn()
@@ -320,10 +335,10 @@ fn render<W: Write>(
         format_board(game.board(), &legal_moves, last_move),
         format_status_line(game),
         last_move_suffix,
-        format_players_line(controllers),
+        format_info_line(game.mode(), controllers),
     )?;
 
-    if game.state() == GameState::GameOver {
+    if game.is_game_over() {
         if let Some(msg) = status_message {
             writeln!(out, "{}", msg)?;
         }
@@ -343,9 +358,14 @@ fn render<W: Write>(
                 ai_label
             )?;
         } else {
+            let hint_example = match game.phase() {
+                GamePhase::OpeningSetup { .. } => "D4",
+                _ => "C4",
+            };
             write!(
                 out,
-                "Enter move (e.g. C4), 'ai', 'hint', 'new', or 'q' to quit: "
+                "Enter move (e.g. {}), 'ai', 'hint', 'new [ollehto|reversi]', or 'q' to quit: ",
+                hint_example
             )?;
         }
     }
@@ -358,7 +378,7 @@ fn play_single_ai_turn(
     controllers: &mut Controllers,
     last_move: &mut Option<Coord>,
 ) -> Option<String> {
-    if game.state() == GameState::GameOver {
+    if game.is_game_over() {
         return None;
     }
 
@@ -379,7 +399,7 @@ fn play_single_ai_turn(
 
     *last_move = Some(chosen);
     let coord_str = format_coord(chosen);
-    if game.state() == GameState::PlayedAndPassed {
+    if game.phase() == GamePhase::Playing(TurnType::AfterPass) {
         Some(format!(
             "{} ({}) played {} ({} passed).",
             piece_name(player),
@@ -501,7 +521,7 @@ pub fn run_with_config_and_io<R: BufRead, W: Write>(
     mut input: R,
     mut output: W,
 ) -> io::Result<()> {
-    let mut game = Game::new();
+    let mut game = Game::with_mode(config.mode);
     let mut controllers = Controllers::from_config(config);
     let mut last_move: Option<Coord> = None;
     let mut status_message: Option<String> = None;
@@ -509,13 +529,13 @@ pub fn run_with_config_and_io<R: BufRead, W: Write>(
     let mut line = String::new();
 
     loop {
-        if game.state() != GameState::GameOver {
+        if !game.is_game_over() {
             let should_auto_play = controllers.get(game.current_turn().player).is_ai()
                 && (!controllers.both_ai() || auto_run_ai_vs_ai);
 
             if should_auto_play {
                 let mut notes: Vec<String> = Vec::new();
-                while game.state() != GameState::GameOver
+                while !game.is_game_over()
                     && controllers.get(game.current_turn().player).is_ai()
                     && (!controllers.both_ai() || auto_run_ai_vs_ai)
                 {
@@ -541,7 +561,7 @@ pub fn run_with_config_and_io<R: BufRead, W: Write>(
             status_message.as_deref(),
         )?;
 
-        if game.state() == GameState::GameOver {
+        if game.is_game_over() {
             break;
         }
 
@@ -566,13 +586,41 @@ pub fn run_with_config_and_io<R: BufRead, W: Write>(
                 auto_run_ai_vs_ai = true;
                 continue;
             }
-            if (cmd.eq_ignore_ascii_case("new") || cmd.eq_ignore_ascii_case("restart"))
-                && args.is_empty()
-            {
-                game = Game::new();
-                last_move = None;
-                auto_run_ai_vs_ai = false;
-                status_message = Some("Started a new game.".to_string());
+            if cmd.eq_ignore_ascii_case("mode") {
+                status_message = Some(
+                    "Game mode cannot be changed mid-game. Start a new game with 'new ollehto' or 'new reversi'."
+                        .to_string(),
+                );
+                continue;
+            }
+            if cmd.eq_ignore_ascii_case("new") || cmd.eq_ignore_ascii_case("restart") {
+                match args {
+                    [] => {
+                        let mode = game.mode();
+                        game = Game::with_mode(mode);
+                        last_move = None;
+                        auto_run_ai_vs_ai = false;
+                        status_message = Some(format!("Started a new {} game.", mode.name()));
+                    }
+                    [mode_str] => match GameMode::from_id(mode_str) {
+                        Some(mode) => {
+                            game = Game::with_mode(mode);
+                            last_move = None;
+                            auto_run_ai_vs_ai = false;
+                            status_message = Some(format!("Started a new {} game.", mode.name()));
+                        }
+                        None => {
+                            status_message = Some(format!(
+                                "Unknown mode '{}'. Use 'new ollehto' or 'new reversi'.",
+                                mode_str
+                            ));
+                        }
+                    },
+                    _ => {
+                        status_message =
+                            Some("Usage: new [ollehto|reversi]".to_string());
+                    }
+                }
                 continue;
             }
             if (cmd.eq_ignore_ascii_case("help") || cmd == "?") && args.is_empty() {
@@ -606,7 +654,7 @@ pub fn run_with_config_and_io<R: BufRead, W: Write>(
             Ok(coord) => match game.try_play(coord) {
                 Ok(()) => {
                     last_move = Some(coord);
-                    if game.state() == GameState::PlayedAndPassed {
+                    if game.phase() == GamePhase::Playing(TurnType::AfterPass) {
                         let active = game.current_turn().player;
                         status_message = Some(format!(
                             "{} has no valid moves — {} plays again!",
@@ -689,7 +737,7 @@ mod tests {
         assert_eq!(board_initial.matches(LEGAL_MOVE_SYMBOL).count(), 4);
         assert!(!board_initial.contains(']'));
 
-        // Play C4 (3, 2) as White and verify bracket highlight + 3 legal moves for Black.
+        // Play C4 (3, 2) as Black and verify bracket highlight + 3 legal moves for White.
         game.try_play((3, 2).into()).unwrap();
         let next_moves: Vec<Coord> = game
             .current_turn()
@@ -699,14 +747,14 @@ mod tests {
             .collect();
         let board_after = format_board(game.board(), &next_moves, Some((3, 2).into()));
 
-        assert_eq!(board_after.matches(WHITE_DISC).count(), 4);
-        assert_eq!(board_after.matches(BLACK_DISC).count(), 1);
+        assert_eq!(board_after.matches(BLACK_DISC).count(), 4);
+        assert_eq!(board_after.matches(WHITE_DISC).count(), 1);
         assert_eq!(board_after.matches(LEGAL_MOVE_SYMBOL).count(), 3);
         assert_eq!(
             board_after
                 .matches(&format!(
                     "{}[{}{}{}]{}",
-                    FG_LAST_MOVE, FG_WHITE, WHITE_DISC, FG_LAST_MOVE, RESET
+                    FG_LAST_MOVE, FG_BLACK, BLACK_DISC, FG_LAST_MOVE, RESET
                 ))
                 .count(),
             1
@@ -716,18 +764,18 @@ mod tests {
     #[test]
     fn formats_status_line_for_turns_and_scores() {
         let mut game = Game::new();
-        let wb = piece_badge(Piece::White);
         let bb = piece_badge(Piece::Black);
+        let wb = piece_badge(Piece::White);
 
         assert_eq!(
             format_status_line(&game),
-            format!("Turn: {} White | Score: {} 2 - {} 2", wb, wb, bb)
+            format!("Turn: {} Black | Score: {} 2 - {} 2", bb, bb, wb)
         );
 
         game.try_play((3, 2).into()).unwrap();
         assert_eq!(
             format_status_line(&game),
-            format!("Turn: {} Black | Score: {} 4 - {} 1", bb, wb, bb)
+            format!("Turn: {} White | Score: {} 4 - {} 1", wb, bb, wb)
         );
     }
 
@@ -740,77 +788,87 @@ mod tests {
 
         let rendered = String::from_utf8(output).unwrap();
         let frames: Vec<&str> = rendered.split(CLEAR_SCREEN_AND_HOME).skip(1).collect();
-        let wb = piece_badge(Piece::White);
         let bb = piece_badge(Piece::Black);
+        let wb = piece_badge(Piece::White);
 
         assert_eq!(frames.len(), 4);
-        assert!(frames[0].contains(&format!("Turn: {} White | Score: {} 2 - {} 2", wb, wb, bb)));
+        assert!(frames[0].contains(&format!("Turn: {} Black | Score: {} 2 - {} 2", bb, bb, wb)));
+        assert!(frames[0].contains("Mode: Ollehto | Players: B=Human | W=Human"));
         assert_eq!(frames[0].matches(LEGAL_MOVE_SYMBOL).count(), 4);
-        assert!(!frames[0].contains(']'));
+        assert!(!frames[0].contains("Last:"));
 
         assert!(frames[1].contains("Invalid move (A1). Please try again."));
-        assert!(frames[1].contains(&format!("Turn: {} White | Score: {} 2 - {} 2", wb, wb, bb)));
-        assert!(!frames[1].contains(']'));
+        assert!(frames[1].contains(&format!("Turn: {} Black | Score: {} 2 - {} 2", bb, bb, wb)));
+        assert!(!frames[1].contains("Last:"));
 
         assert!(frames[2].contains(&format!(
-            "Turn: {} Black | Score: {} 4 - {} 1 | Last: C4",
-            bb, wb, bb
+            "Turn: {} White | Score: {} 4 - {} 1 | Last: C4",
+            wb, bb, wb
         )));
-        assert!(frames[2].contains(']'));
+        assert!(frames[2].contains(&format!("{}[{}{}{}]", FG_LAST_MOVE, FG_BLACK, BLACK_DISC, FG_LAST_MOVE)));
         assert_eq!(frames[2].matches(LEGAL_MOVE_SYMBOL).count(), 3);
 
         assert!(frames[3].contains(&format!(
-            "Turn: {} White | Score: {} 3 - {} 3 | Last: C5",
-            wb, wb, bb
+            "Turn: {} Black | Score: {} 3 - {} 3 | Last: C5",
+            bb, bb, wb
         )));
-        assert!(frames[3].contains(']'));
+        assert!(frames[3].contains(&format!("{}[{}{}{}]", FG_LAST_MOVE, FG_WHITE, WHITE_DISC, FG_LAST_MOVE)));
     }
 
     #[test]
     fn can_enable_and_disable_ai_mid_game() {
-        let input = Cursor::new("ai b v0\nC4\nai b human\nq\n");
+        // Start hot-seat Ollehto (Black moves first).
+        // Switch White to v0, Black plays C4, White (v0) replies, switch White back to human.
+        let input = Cursor::new("ai w v0\nC4\nai w human\nq\n");
         let mut output = Vec::new();
 
         run_with_io(input, &mut output).unwrap();
 
         let rendered = String::from_utf8(output).unwrap();
         let frames: Vec<&str> = rendered.split(CLEAR_SCREEN_AND_HOME).skip(1).collect();
-        let wb = piece_badge(Piece::White);
         let bb = piece_badge(Piece::Black);
+        let wb = piece_badge(Piece::White);
 
         assert_eq!(frames.len(), 4);
-        assert!(frames[0].contains("Players: W=Human | B=Human"));
-        assert!(frames[1].contains("Players: W=Human | B=v0 (Pothelo Heuristic)"));
-        assert!(frames[1].contains(&format!("Turn: {} White", wb)));
-        assert!(frames[2].contains("Black (v0) played"));
-        assert!(frames[2].contains(&format!("Turn: {} White | Score: {} 3 - {} 3 | Last: ", wb, wb, bb)));
+        assert!(frames[0].contains("Players: B=Human | W=Human"));
+        assert!(frames[1].contains("Players: B=Human | W=v0 (Pothelo Heuristic)"));
+        assert!(frames[1].contains(&format!("Turn: {} Black", bb)));
+        assert!(frames[2].contains("White (v0) played"));
+        assert!(frames[2].contains(&format!(
+            "Turn: {} Black | Score: {} 3 - {} 3 | Last: ",
+            bb, bb, wb
+        )));
         assert!(frames[2].contains(']'));
-        assert!(frames[3].contains("Players: W=Human | B=Human"));
+        assert!(frames[3].contains("Players: B=Human | W=Human"));
     }
 
     #[test]
     fn assigning_ai_to_active_player_immediately_plays_its_turn() {
-        let input = Cursor::new("ai w v0\nq\n");
+        let input = Cursor::new("ai b v0\nq\n");
         let mut output = Vec::new();
 
         run_with_io(input, &mut output).unwrap();
 
         let rendered = String::from_utf8(output).unwrap();
         let frames: Vec<&str> = rendered.split(CLEAR_SCREEN_AND_HOME).skip(1).collect();
-        let wb = piece_badge(Piece::White);
         let bb = piece_badge(Piece::Black);
+        let wb = piece_badge(Piece::White);
 
         assert_eq!(frames.len(), 2);
-        assert!(frames[0].contains(&format!("Turn: {} White | Score: {} 2 - {} 2", wb, wb, bb)));
-        assert!(frames[1].contains("Players: W=v0 (Pothelo Heuristic) | B=Human"));
-        assert!(frames[1].contains("White (v0) played"));
-        assert!(frames[1].contains(&format!("Turn: {} Black | Score: {} 4 - {} 1 | Last: ", bb, wb, bb)));
+        assert!(frames[0].contains(&format!("Turn: {} Black | Score: {} 2 - {} 2", bb, bb, wb)));
+        assert!(frames[1].contains("Players: B=v0 (Pothelo Heuristic) | W=Human"));
+        assert!(frames[1].contains("Black (v0) played"));
+        assert!(frames[1].contains(&format!(
+            "Turn: {} White | Score: {} 4 - {} 1 | Last: ",
+            wb, bb, wb
+        )));
         assert!(frames[1].contains(']'));
     }
 
     #[test]
     fn ai_vs_ai_can_step_and_run_to_game_over() {
         let config = CliConfig {
+            mode: GameMode::Ollehto,
             white: PlayerSpec::Ai(AiKind::V0Heuristic),
             black: PlayerSpec::Ai(AiKind::V0Heuristic),
         };
@@ -821,13 +879,16 @@ mod tests {
 
         let rendered = String::from_utf8(output).unwrap();
         let frames: Vec<&str> = rendered.split(CLEAR_SCREEN_AND_HOME).skip(1).collect();
-        let wb = piece_badge(Piece::White);
         let bb = piece_badge(Piece::Black);
+        let wb = piece_badge(Piece::White);
 
         assert_eq!(frames.len(), 3);
-        assert!(frames[0].contains(&format!("Turn: {} White | Score: {} 2 - {} 2", wb, wb, bb)));
-        assert!(frames[1].contains("White (v0) played"));
-        assert!(frames[1].contains(&format!("Turn: {} Black | Score: {} 4 - {} 1 | Last: ", bb, wb, bb)));
+        assert!(frames[0].contains(&format!("Turn: {} Black | Score: {} 2 - {} 2", bb, bb, wb)));
+        assert!(frames[1].contains("Black (v0) played"));
+        assert!(frames[1].contains(&format!(
+            "Turn: {} White | Score: {} 4 - {} 1 | Last: ",
+            wb, bb, wb
+        )));
         assert!(frames[2].contains("Game Over!"));
     }
 
@@ -846,6 +907,38 @@ mod tests {
         assert!(frames[1].contains("random - Random"));
         assert!(frames[1].contains("v0 - v0 (Pothelo Heuristic)"));
         assert!(frames[2].contains("Hint (v3): try "));
-        assert!(frames[3].contains("Players: W=Human | B=Random"));
+        assert!(frames[3].contains("Players: B=Random | W=Human"));
+    }
+
+    #[test]
+    fn game_mode_cannot_be_changed_mid_game_and_reversi_mode_works() {
+        // 1. In Ollehto, try 'mode reversi' -> rejected without resetting game.
+        // 2. Start a fresh Reversi game via 'new reversi' -> empty board, 0-0 score.
+        // 3. Play parallel opening D4, E4, D5, E5, then capture at F4!
+        let input = Cursor::new("C4\nmode reversi\nnew reversi\nD4\nE4\nD5\nE5\nF4\nq\n");
+        let mut output = Vec::new();
+
+        run_with_io(input, &mut output).unwrap();
+
+        let rendered = String::from_utf8(output).unwrap();
+        let frames: Vec<&str> = rendered.split(CLEAR_SCREEN_AND_HOME).skip(1).collect();
+        let bb = piece_badge(Piece::Black);
+        let wb = piece_badge(Piece::White);
+
+        // Frame 2: after 'mode reversi' -> rejected, still Ollehto at 4-1!
+        assert!(frames[2].contains("Game mode cannot be changed mid-game."));
+        assert!(frames[2].contains("Mode: Ollehto"));
+        assert!(frames[2].contains(&format!("Score: {} 4 - {} 1", bb, wb)));
+
+        // Frame 3: after 'new reversi' -> Mode: Reversi, Setup (1/4), 0-0 score!
+        assert!(frames[3].contains("Mode: Reversi"));
+        assert!(frames[3].contains(&format!("Setup (1/4): {} Black | Score: {} 0 - {} 0", bb, bb, wb)));
+
+        // Frame 8: after parallel D4, E4, D5, E5 and Black's capture F4 -> 4-1!
+        assert!(frames[8].contains("Mode: Reversi"));
+        assert!(frames[8].contains(&format!(
+            "Turn: {} White | Score: {} 4 - {} 1 | Last: F4",
+            wb, bb, wb
+        )));
     }
 }

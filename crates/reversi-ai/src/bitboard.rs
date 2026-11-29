@@ -1,4 +1,4 @@
-use reversi_core::{Board, BoardSquare, Coord, Game, Piece};
+use reversi_core::{Board, BoardSquare, Coord, Game, GameMode, Piece};
 
 /// Mask excluding File A (column 0).
 pub const NOT_A_FILE: u64 = 0xFEFE_FEFE_FEFE_FEFE;
@@ -13,6 +13,8 @@ pub const CORNERS: u64 = 0x8100_0000_0000_0081;
 pub const X_SQUARES: u64 = 0x0042_0000_0000_4200;
 /// C-squares orthogonally adjacent to corners: B1, G1, A2, H2, A7, H7, B8, G8.
 pub const C_SQUARES: u64 = 0x4281_0000_0000_8142;
+/// Center 2x2 squares used for classic Reversi opening placement: D4 (27), E4 (28), D5 (35), E5 (36).
+pub const CENTER_2X2: u64 = (1u64 << 27) | (1u64 << 28) | (1u64 << 35) | (1u64 << 36);
 
 /// Compact two-`u64` bitboard representation from the side-to-move's perspective.
 ///
@@ -73,13 +75,27 @@ impl BitboardState {
         Self { me, opp }
     }
 
-    /// Initial Reversi starting position (matches `reversi_core::Game::new()` where White moves first).
+    pub const fn empty_board() -> Self {
+        Self { me: 0, opp: 0 }
+    }
+
+    /// Standard Ollehto starting position (matches `reversi_core::Game::new()` where Black moves first).
     pub const fn standard_start() -> Self {
-        // White (`me`): (3,4)=28, (4,3)=35
-        // Black (`opp`): (3,3)=27, (4,4)=36
+        // Black (`me`): (3,4)=28, (4,3)=35
+        // White (`opp`): (3,3)=27, (4,4)=36
         Self {
             me: (1u64 << 28) | (1u64 << 35),
             opp: (1u64 << 27) | (1u64 << 36),
+        }
+    }
+
+    /// Canonical parallel 4-disc Reversi starting position after the free 2x2 opening.
+    pub const fn parallel_start() -> Self {
+        // First player (`me`): D4 (27), D5 (35)
+        // Second player (`opp`): E4 (28), E5 (36)
+        Self {
+            me: (1u64 << 27) | (1u64 << 35),
+            opp: (1u64 << 28) | (1u64 << 36),
         }
     }
 
@@ -223,6 +239,33 @@ impl BitboardState {
         }
     }
 
+    /// Mode-aware legal moves: during the first 4 plies of classic Reversi, legal moves are
+    /// the remaining empty squares in the center 2x2.
+    #[inline]
+    pub fn legal_moves_for_mode(&self, mode: GameMode) -> u64 {
+        if mode == GameMode::Reversi && self.disc_count() < 4 {
+            CENTER_2X2 & self.empty()
+        } else {
+            self.legal_moves()
+        }
+    }
+
+    /// Mode-aware move application: during the first 4 plies of classic Reversi, places a
+    /// disc in the center 2x2 without flipping any opponent discs.
+    #[inline]
+    pub fn apply_move_for_mode(&self, sq: u8, mode: GameMode) -> BitboardState {
+        if mode == GameMode::Reversi && self.disc_count() < 4 {
+            let move_bit = 1u64 << sq;
+            debug_assert!((CENTER_2X2 & self.empty() & move_bit) != 0);
+            BitboardState {
+                me: self.opp,
+                opp: self.me | move_bit,
+            }
+        } else {
+            self.apply_move(sq)
+        }
+    }
+
     /// Swap side-to-move (used when `me` has no legal moves).
     #[inline(always)]
     pub const fn pass(&self) -> BitboardState {
@@ -273,7 +316,7 @@ impl BitboardState {
         Self::flip_horizontal(Self::transpose(bb))
     }
 
-    /// Count leaf nodes at `depth` plies (canonical Othello Perft).
+    /// Count leaf nodes at `depth` plies (canonical Ollehto Perft).
     pub fn perft(&self, depth: u8) -> u64 {
         if depth == 0 {
             return 1;
@@ -322,14 +365,14 @@ impl Iterator for BitIter {
 
 #[cfg(test)]
 mod tests {
-    use reversi_core::{Board, Game, GameState, Piece};
+    use reversi_core::{Board, Game, GamePhase, Piece, TurnType};
 
     use crate::rng::Rng;
 
     use super::*;
 
     #[test]
-    fn canonical_othello_perft_depths_1_through_6() {
+    fn canonical_ollehto_perft_depths_1_through_6() {
         let start = BitboardState::standard_start();
         assert_eq!(start.perft(1), 4);
         assert_eq!(start.perft(2), 12);
@@ -340,7 +383,7 @@ mod tests {
     }
 
     #[test]
-    fn canonical_othello_perft_depth_7() {
+    fn canonical_ollehto_perft_depth_7() {
         let start = BitboardState::standard_start();
         assert_eq!(start.perft(7), 55_092);
     }
@@ -413,7 +456,7 @@ mod tests {
             let mut bb = BitboardState::standard_start();
             assert_eq!(bb, BitboardState::from_game(&game));
 
-            while game.state() != GameState::GameOver {
+            while !game.is_game_over() {
                 assert!(!bb.is_terminal());
 
                 // Verify legal moves match 1-to-1
@@ -435,10 +478,10 @@ mod tests {
                 // Match `reversi_core::Game`'s automatic pass handling
                 if bb.legal_moves() == 0 && !bb.is_terminal() {
                     bb = bb.pass();
-                    assert_eq!(game.state(), GameState::PlayedAndPassed);
+                    assert_eq!(game.phase(), GamePhase::Playing(TurnType::AfterPass));
                 }
 
-                if game.state() == GameState::GameOver {
+                if game.is_game_over() {
                     assert!(bb.is_terminal());
                     // Compare final disc counts (note: Game leaves current_turn as the last checked player)
                     let core_total = game.score().for_player(Piece::White)
@@ -452,10 +495,48 @@ mod tests {
     }
 
     #[test]
+    fn matches_reversi_core_across_100_random_reversi_mode_games() {
+        let mut rng = Rng::with_seed(0xAE5E_2026);
+
+        for _ in 0..100 {
+            let mut game = Game::with_mode(GameMode::Reversi);
+            let mut bb = BitboardState::empty_board();
+            assert_eq!(bb, BitboardState::from_game(&game));
+
+            while !game.is_game_over() {
+                let core_mask = game
+                    .current_turn()
+                    .valid_moves
+                    .iter()
+                    .fold(0u64, |acc, mv| acc | (1u64 << coord_to_sq(*mv.coord())));
+                let bb_mask = bb.legal_moves_for_mode(GameMode::Reversi);
+                assert_eq!(bb_mask, core_mask);
+
+                let moves: Vec<u8> = BitIter(bb_mask).collect();
+                let sq = moves[rng.next_usize(moves.len())];
+
+                game.try_play(sq_to_coord(sq)).unwrap();
+                bb = bb.apply_move_for_mode(sq, GameMode::Reversi);
+
+                if bb.disc_count() >= 4 && bb.legal_moves() == 0 && !bb.is_terminal() {
+                    bb = bb.pass();
+                    assert_eq!(game.phase(), GamePhase::Playing(TurnType::AfterPass));
+                }
+
+                if game.is_game_over() {
+                    assert!(bb.is_terminal());
+                } else {
+                    assert_eq!(bb, BitboardState::from_game(&game));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn from_board_matches_standard_start() {
         let board = Board::new();
         assert_eq!(
-            BitboardState::from_board(&board, Piece::White),
+            BitboardState::from_board(&board, Piece::Black),
             BitboardState::standard_start()
         );
     }

@@ -11,17 +11,24 @@ pub struct Board {
 impl Board {
     pub const BOARD_SIZE: usize = 8; // keep this low to avoid problems with isize <-> conversions
 
+    /// Creates a standard Ollehto starting board:
+    /// D4 (3,3) = White, E5 (4,4) = White, E4 (3,4) = Black, D5 (4,3) = Black.
     pub fn new() -> Board {
-        let mut board = Board {
-            squares: Array2D::filled_with(BoardSquare::Unplayed, Board::BOARD_SIZE, Board::BOARD_SIZE),
-        };
+        let mut board = Board::empty();
 
-        board.squares[(3, 3)] = BoardSquare::Played(Piece::Black);
-        board.squares[(4, 4)] = BoardSquare::Played(Piece::Black);
-        board.squares[(3, 4)] = BoardSquare::Played(Piece::White);
-        board.squares[(4, 3)] = BoardSquare::Played(Piece::White);
+        board.squares[(3, 3)] = BoardSquare::Played(Piece::White);
+        board.squares[(4, 4)] = BoardSquare::Played(Piece::White);
+        board.squares[(3, 4)] = BoardSquare::Played(Piece::Black);
+        board.squares[(4, 3)] = BoardSquare::Played(Piece::Black);
 
         board
+    }
+
+    /// Creates an empty 8x8 board (used for the opening phase of classic Reversi).
+    pub fn empty() -> Board {
+        Board {
+            squares: Array2D::filled_with(BoardSquare::Unplayed, Board::BOARD_SIZE, Board::BOARD_SIZE),
+        }
     }
 
     pub fn from_pieces(pieces: [[Option<Piece>; Board::BOARD_SIZE]; Board::BOARD_SIZE]) -> Board {
@@ -95,15 +102,19 @@ mod tests {
     fn can_initialize_board() {
         let board = Board::new();
 
-        // Asserting initial positions
-        assert_eq!(board.squares[(3, 3)], BoardSquare::Played(Piece::Black));
-        assert_eq!(board.squares[(4, 4)], BoardSquare::Played(Piece::Black));
-        assert_eq!(board.squares[(3, 4)], BoardSquare::Played(Piece::White));
-        assert_eq!(board.squares[(4, 3)], BoardSquare::Played(Piece::White));
+        // Asserting standard Ollehto initial positions
+        assert_eq!(board.squares[(3, 3)], BoardSquare::Played(Piece::White));
+        assert_eq!(board.squares[(4, 4)], BoardSquare::Played(Piece::White));
+        assert_eq!(board.squares[(3, 4)], BoardSquare::Played(Piece::Black));
+        assert_eq!(board.squares[(4, 3)], BoardSquare::Played(Piece::Black));
 
         // Asserting board size, which must be 8 to avoid problems with isize <-> conversions
         assert_eq!(board.squares.num_columns(), 8);
         assert_eq!(board.squares.num_rows(), 8);
+
+        let empty = Board::empty();
+        assert_eq!(empty.square_at((3, 3).into()), BoardSquare::Unplayed);
+        assert_eq!(empty.square_at((4, 4).into()), BoardSquare::Unplayed);
     }
 
     #[test]
@@ -113,10 +124,10 @@ mod tests {
         coords.push((3, 2).into());
         coords.push((3, 3).into());
 
-        board.set_squares(coords, Piece::White);
+        board.set_squares(coords, Piece::Black);
 
-        assert_eq!(board.squares[(3, 2)], BoardSquare::Played(Piece::White));
-        assert_eq!(board.squares[(3, 3)], BoardSquare::Played(Piece::White));
+        assert_eq!(board.squares[(3, 2)], BoardSquare::Played(Piece::Black));
+        assert_eq!(board.squares[(3, 3)], BoardSquare::Played(Piece::Black));
     }
 
     #[test]
@@ -139,15 +150,15 @@ mod tests {
         let board = Board::new();
 
         assert_eq!(board.size(), 8);
-        assert_eq!(board.square_at((3, 3).into()), BoardSquare::Played(Piece::Black));
-        assert_eq!(board.square_at((3, 4).into()), BoardSquare::Played(Piece::White));
+        assert_eq!(board.square_at((3, 3).into()), BoardSquare::Played(Piece::White));
+        assert_eq!(board.square_at((3, 4).into()), BoardSquare::Played(Piece::Black));
         assert_eq!(board.square_at((0, 0).into()), BoardSquare::Unplayed);
         assert_eq!(board.square_at((8, 8).into()), BoardSquare::OutOfBounds);
 
         let rows: Vec<Vec<BoardSquare>> = board.rows().map(|r| r.collect()).collect();
         assert_eq!(rows.len(), 8);
         assert!(rows.iter().all(|row| row.len() == 8));
-        assert_eq!(rows[3][3], BoardSquare::Played(Piece::Black));
-        assert_eq!(rows[4][3], BoardSquare::Played(Piece::White));
+        assert_eq!(rows[3][3], BoardSquare::Played(Piece::White));
+        assert_eq!(rows[4][3], BoardSquare::Played(Piece::Black));
     }
 }

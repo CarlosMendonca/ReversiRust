@@ -1,4 +1,4 @@
-use reversi_core::{Board, Coord, Game, GameState, PositionalOutcome};
+use reversi_core::{Board, Coord, Game, GamePhase, PositionalOutcome, TurnType};
 
 use crate::rng::Rng;
 use crate::AiPlayer;
@@ -79,9 +79,14 @@ impl V0HeuristicAi {
             return 0;
         }
 
-        // Only evaluate opponent replies when control actually passes to the opponent.
-        // If `PlayedAndPassed` or `GameOver`, the opponent has 0 legal moves.
-        if simulated.state() != GameState::Played {
+        // Only evaluate opponent replies when control actually switched to the opponent.
+        // If `AfterPass` or `GameOver`, the opponent has 0 legal moves.
+        if !matches!(
+            simulated.phase(),
+            GamePhase::OpeningSetup { .. }
+                | GamePhase::Playing(TurnType::Initial)
+                | GamePhase::Playing(TurnType::Regular)
+        ) {
             return 0;
         }
 
@@ -121,7 +126,7 @@ impl AiPlayer for V0HeuristicAi {
     }
 
     fn choose_move(&mut self, game: &Game) -> Option<Coord> {
-        if game.state() == GameState::GameOver {
+        if game.is_game_over() {
             return None;
         }
 
@@ -161,7 +166,7 @@ impl AiPlayer for V0HeuristicAi {
 mod tests {
     use std::collections::HashSet;
 
-    use reversi_core::{Board, Coord, Game, GameState, Piece, PositionalOutcome};
+    use reversi_core::{Board, Coord, Game, Piece, PositionalOutcome};
 
     use super::*;
 
@@ -195,6 +200,29 @@ mod tests {
             chosen.len() > 1,
             "random tie-breaking should vary across seeds"
         );
+    }
+
+    #[test]
+    fn completes_full_reversi_mode_game_legally() {
+        let mut game = Game::with_mode(reversi_core::GameMode::Reversi);
+        let mut white_ai = V0HeuristicAi::with_seed(111);
+        let mut black_ai = V0HeuristicAi::with_seed(222);
+
+        let mut moves_played = 0;
+        while !game.is_game_over() {
+            let chosen = match game.current_turn().player {
+                Piece::White => white_ai.choose_move(&game),
+                Piece::Black => black_ai.choose_move(&game),
+            }
+            .expect("active player must have a move before GameOver");
+
+            game.try_play(chosen).expect("AI must always choose a legal move");
+            moves_played += 1;
+            assert!(moves_played <= 64, "Reversi has at most 64 moves");
+        }
+
+        assert!(game.outcome().is_some());
+        assert!(moves_played >= 4);
     }
 
     #[test]
@@ -284,7 +312,7 @@ mod tests {
         let mut grid = empty_grid();
         grid[0][0] = Some(Piece::White);
         let game = Game::from_board(Board::from_pieces(grid), Piece::White);
-        assert_eq!(game.state(), GameState::GameOver);
+        assert!(game.is_game_over());
 
         let mut ai = V0HeuristicAi::with_seed(1);
         assert_eq!(ai.choose_move(&game), None);
@@ -297,7 +325,7 @@ mod tests {
         let mut black_ai = V0HeuristicAi::with_seed(200);
 
         let mut moves_played = 0;
-        while game.state() != GameState::GameOver {
+        while !game.is_game_over() {
             let chosen = match game.current_turn().player {
                 Piece::White => white_ai.choose_move(&game),
                 Piece::Black => black_ai.choose_move(&game),

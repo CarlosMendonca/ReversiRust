@@ -4,6 +4,7 @@ use std::env;
 
 use console::{CliConfig, PlayerSpec};
 use reversi_ai::AiKind;
+use reversi_core::GameMode;
 
 fn parse_player_spec(value: &str) -> Result<PlayerSpec, String> {
     if value.eq_ignore_ascii_case("human") || value.eq_ignore_ascii_case("h") {
@@ -21,19 +22,27 @@ fn parse_player_spec(value: &str) -> Result<PlayerSpec, String> {
         })
 }
 
+fn parse_mode(value: &str) -> Result<GameMode, String> {
+    GameMode::from_id(value)
+        .ok_or_else(|| format!("Unknown mode '{}'. Use 'ollehto' or 'reversi'.", value))
+}
+
 fn print_usage() {
-    println!("Reversi CLI");
+    println!("Reversi / Ollehto CLI");
     println!();
     println!("Usage: reversi-cli [OPTIONS]");
     println!();
     println!("Options:");
-    println!("  -w, --white <human|AI_ID>   Controller for White (default: human)");
-    println!("  -b, --black <human|AI_ID>   Controller for Black (default: human)");
-    println!("      --list-ais              List available AI modules and exit");
-    println!("  -h, --help                  Show this help message and exit");
+    println!("  -m, --mode <ollehto|reversi>  Game mode (default: ollehto; immutable mid-game)");
+    println!("  -b, --black <human|AI_ID>     Controller for Black (default: human; moves first)");
+    println!("  -w, --white <human|AI_ID>     Controller for White (default: human)");
+    println!("      --list-ais                List available AI modules and exit");
+    println!("  -h, --help                    Show this help message and exit");
     println!();
-    println!("During gameplay, you can switch controllers at any time with:");
+    println!("During gameplay, you can switch AI controllers at any time with:");
     println!("  ai <w|b|both> <human|AI_ID>");
+    println!("To switch game mode, start a new game with:");
+    println!("  new <ollehto|reversi>");
 }
 
 fn print_ais() {
@@ -56,6 +65,12 @@ fn parse_args() -> Result<Option<CliConfig>, String> {
             "--list-ais" => {
                 print_ais();
                 return Ok(None);
+            }
+            "-m" | "--mode" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("Missing value for {}", arg))?;
+                config.mode = parse_mode(&value)?;
             }
             "-w" | "--white" => {
                 let value = args

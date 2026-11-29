@@ -177,7 +177,13 @@ fn generate_games<E: Evaluator + Clone + Send + Sync>(
                             cfg.max_opening_plies.saturating_sub(cfg.min_opening_plies) + 1;
                         let opening_plies = cfg.min_opening_plies + rng.next_usize(span);
 
-                        let mut state = BitboardState::standard_start();
+                        // Train on BOTH Ollehto (diagonal cross) and classic Reversi (parallel cross)
+                        // so the unified v3 pattern tables are sharp in both game modes.
+                        let mut state = if (game_id & 1) == 0 {
+                            BitboardState::standard_start()
+                        } else {
+                            BitboardState::parallel_start()
+                        };
                         let mut is_first_player = true;
                         let mut ply = 0usize;
                         pending.clear();

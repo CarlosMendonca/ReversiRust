@@ -6,6 +6,6 @@ pub mod piece;
 
 pub use board::Board;
 pub use coord::{Coord, Vector};
-pub use game::{Game, GameOutcome, GameState, PlayError, Score, Turn};
+pub use game::{Game, GameMode, GameOutcome, GamePhase, PlayError, Score, Turn, TurnType};
 pub use move_result::{MoveResult, PositionalOutcome};
 pub use piece::{BoardSquare, Piece};

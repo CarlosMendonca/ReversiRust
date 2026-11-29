@@ -167,4 +167,35 @@ mod tests {
             assert_eq!(ai.description(), kind.description());
         }
     }
+
+    #[test]
+    fn all_registered_ais_play_complete_games_in_both_ollehto_and_reversi() {
+        use reversi_core::{Game, GameMode, Piece};
+
+        let fast_cfg = SearchConfig {
+            max_depth: 2,
+            time_limit: None,
+            endgame_threshold: 6,
+            tt_bits: 12,
+        };
+
+        for &mode in &[GameMode::Ollehto, GameMode::Reversi] {
+            for &kind in AiKind::ALL {
+                let mut game = Game::with_mode(mode);
+                let mut black = kind.build_with_search_config(1, fast_cfg);
+                let mut white = kind.build_with_search_config(2, fast_cfg);
+
+                while !game.is_game_over() {
+                    let mv = match game.current_turn().player {
+                        Piece::Black => black.choose_move(&game),
+                        Piece::White => white.choose_move(&game),
+                    }
+                    .expect("AI must produce a move");
+                    game.try_play(mv)
+                        .expect("AI move must be legal in both Ollehto and Reversi");
+                }
+                assert!(game.outcome().is_some());
+            }
+        }
+    }
 }

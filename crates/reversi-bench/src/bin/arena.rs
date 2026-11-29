@@ -4,7 +4,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use reversi_ai::{AiKind, AiPlayer, SearchConfig};
-use reversi_core::{Game, GameOutcome, GameState, Piece};
+use reversi_core::{Game, GameMode, GameOutcome, Piece};
 
 fn parse_agent(s: &str) -> Result<AiKind, String> {
     AiKind::from_id(s).ok_or_else(|| {
@@ -14,6 +14,7 @@ fn parse_agent(s: &str) -> Result<AiKind, String> {
 }
 
 struct ArenaConfig {
+    mode: GameMode,
     p1: AiKind,
     p2: AiKind,
     round_robin: bool,
@@ -30,6 +31,7 @@ impl Default for ArenaConfig {
             .map(|n| n.get())
             .unwrap_or(1);
         Self {
+            mode: GameMode::Ollehto,
             p1: AiKind::V0Heuristic,
             p2: AiKind::Random,
             round_robin: false,
@@ -131,11 +133,11 @@ impl SplitMix64 {
     }
 }
 
-fn generate_opening(opening_plies: usize, seed: u64) -> Game {
-    let mut game = Game::new();
+fn generate_opening(mode: GameMode, opening_plies: usize, seed: u64) -> Game {
+    let mut game = Game::with_mode(mode);
     let mut rng = SplitMix64(seed);
     for _ in 0..opening_plies {
-        if game.state() == GameState::GameOver {
+        if game.is_game_over() {
             break;
         }
         let valid = &game.current_turn().valid_moves;
@@ -156,7 +158,7 @@ fn play_single_game(
     black_tel: &mut PlayerTelemetry,
 ) -> (GameOutcome, i32, u64) {
     let mut moves = 0u64;
-    while game.state() != GameState::GameOver {
+    while !game.is_game_over() {
         let t0 = Instant::now();
         let (coord, stats, tel) = match game.current_turn().player {
             Piece::White => {
@@ -240,9 +242,10 @@ fn print_usage() {
     println!("Usage: arena [OPTIONS]");
     println!();
     println!("Options:");
-    println!("  --p1 <AGENT>           Player 1 agent (default: v0)");
-    println!("  --p2 <AGENT>           Player 2 agent (default: random)");
-    println!("  --round-robin          Play all registered AIs against each other and print a 2D table");
+    println!("  --mode <ollehto|reversi>  Game mode (default: ollehto)");
+    println!("  --p1 <AGENT>              Player 1 agent (default: v0)");
+    println!("  --p2 <AGENT>              Player 2 agent (default: random)");
+    println!("  --round-robin             Play all registered AIs against each other and print a 2D table");
     println!("  --games <N>            Total games per matchup (default: 200; rounded up to even pairs)");
     println!("  --opening-plies <K>    Random opening plies per pair (default: 4)");
     println!("  --depth <D>            Max search depth for search-based AIs (default: 6)");
@@ -262,6 +265,11 @@ fn parse_args() -> Result<Option<ArenaConfig>, String> {
             "-h" | "--help" => {
                 print_usage();
                 return Ok(None);
+            }
+            "--mode" => {
+                let val = args.next().ok_or("Missing value for --mode")?;
+                cfg.mode = GameMode::from_id(&val)
+                    .ok_or_else(|| format!("Unknown --mode '{}'. Use 'ollehto' or 'reversi'.", val))?;
             }
             "--p1" => {
                 let val = args.next().ok_or("Missing value for --p1")?;
@@ -357,7 +365,7 @@ fn run_match(cfg: &ArenaConfig, p1: AiKind, p2: AiKind, match_seed: u64) -> (Are
 
                     let pair_seed = match_seed
                         .wrapping_add((pair_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-                    let opening = generate_opening(cfg.opening_plies, pair_seed);
+                    let opening = generate_opening(cfg.mode, cfg.opening_plies, pair_seed);
 
                     // Game A: P1 = White, P2 = Black
                     let (out_a, diff_a, moves_a) = play_single_game(
@@ -429,7 +437,8 @@ fn run_round_robin(cfg: &ArenaConfig) {
     }
 
     println!(
-        "\nRound-Robin Crosstable ({} games/pair, {} swapped pairs, {} opening plies, d={}, eg={}, {:.2}s total)\n",
+        "\nRound-Robin Crosstable [{}] ({} games/pair, {} swapped pairs, {} opening plies, d={}, eg={}, {:.2}s total)\n",
+        cfg.mode.name(),
         games_per_match,
         pairs,
         cfg.opening_plies,
@@ -511,7 +520,8 @@ fn main() {
     let ms_per_move = (elapsed * 1000.0) / combined.total_moves.max(1) as f64;
 
     println!(
-        "Arena: {} (P1) vs {} (P2) | {} games ({} swapped pairs, {} opening plies, {} threads)",
+        "Arena [{}]: {} (P1) vs {} (P2) | {} games ({} swapped pairs, {} opening plies, {} threads)",
+        cfg.mode.name(),
         cfg.p1.id(),
         cfg.p2.id(),
         total_games,

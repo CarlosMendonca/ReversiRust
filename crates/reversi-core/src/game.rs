@@ -7,24 +7,84 @@ use crate::coord::{Coord, Vector};
 use crate::piece::*;
 use crate::move_result::*;
 
+/// Supported rule variations. Fixed at game creation and immutable mid-game.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GameMode {
+    /// Fixed diagonal cross pre-placed in the center 2x2 (D4/E5 = White, E4/D5 = Black),
+    /// Black moves first.
+    Ollehto,
+    /// Classic 1883 Reversi: starts with an empty board; players freely place the first
+    /// 4 discs in the center 2x2 (allowing either a diagonal or parallel setup) before
+    /// standard capturing play begins. Black moves first.
+    Reversi,
+}
+
+impl GameMode {
+    pub fn id(self) -> &'static str {
+        match self {
+            GameMode::Ollehto => "ollehto",
+            GameMode::Reversi => "reversi",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            GameMode::Ollehto => "Ollehto",
+            GameMode::Reversi => "Reversi",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Option<GameMode> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ollehto" => Some(GameMode::Ollehto),
+            "reversi" => Some(GameMode::Reversi),
+            _ => None,
+        }
+    }
+}
+
+impl Default for GameMode {
+    fn default() -> Self {
+        GameMode::Ollehto
+    }
+}
+
+impl fmt::Display for GameMode {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}", self.name())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Turn {
     pub player: Piece,
     pub valid_moves: Vec<PositionalOutcome>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GameState {
-    New,
-    Played,
-    PlayedAndPassed,
-    GameOver,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TurnType {
+    /// First capturing turn (Ollehto start, or immediately after the 4th Reversi setup disc).
+    Initial,
+    /// Normal capturing turn after the opponent moved.
+    Regular,
+    /// Same player moves again because the opponent had no legal moves.
+    AfterPass,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GameOutcome {
     Winner(Piece),
     Tie,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GamePhase {
+    /// Classic Reversi setup: placing the first 4 discs in the center 2x2 (`placed` in 0..4).
+    OpeningSetup { placed: usize },
+    /// Standard capturing gameplay.
+    Playing(TurnType),
+    /// Neither player has any legal moves.
+    GameOver(GameOutcome),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,30 +120,56 @@ impl Score {
     }
 }
 
+const REVERSI_CENTER_2X2: [(usize, usize); 4] = [(3, 3), (3, 4), (4, 3), (4, 4)];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Game {
+    mode: GameMode,
     board: Board,
     current_turn: Turn,
-    state: GameState,
+    phase: GamePhase,
     score: Score,
 }
 
 impl Game {
     pub fn new() -> Game {
-        // Initialize game
-        let mut game = Game {
-            board: Board::new(),
-            current_turn: Turn { player: Piece::White, valid_moves: Vec::new() },
-            state: GameState::New,
-            score: Score::new(2, 2),
+        Game::with_mode(GameMode::Ollehto)
+    }
+
+    pub fn with_mode(mode: GameMode) -> Game {
+        let (board, score, phase) = match mode {
+            GameMode::Ollehto => (
+                Board::new(),
+                Score::new(2, 2),
+                GamePhase::Playing(TurnType::Initial),
+            ),
+            GameMode::Reversi => (
+                Board::empty(),
+                Score::new(0, 0),
+                GamePhase::OpeningSetup { placed: 0 },
+            ),
         };
-        
-        // Advance to next turn knows how to handle a new game
-        game.advance_to_next_turn();
+
+        let mut game = Game {
+            mode,
+            board,
+            current_turn: Turn {
+                player: Piece::Black,
+                valid_moves: Vec::new(),
+            },
+            phase,
+            score,
+        };
+
+        game.set_turn_for(Piece::Black);
         game
     }
 
     pub fn from_board(board: Board, next_player: Piece) -> Game {
+        Game::from_board_with_mode(board, next_player, GameMode::Ollehto)
+    }
+
+    pub fn from_board_with_mode(board: Board, next_player: Piece, mode: GameMode) -> Game {
         let mut black = 0;
         let mut white = 0;
         for row in board.rows() {
@@ -96,29 +182,45 @@ impl Game {
             }
         }
 
+        let total = black + white;
+        let initial_phase = if mode == GameMode::Reversi && total < 4 {
+            GamePhase::OpeningSetup { placed: total }
+        } else {
+            GamePhase::Playing(TurnType::Initial)
+        };
+
         let mut game = Game {
+            mode,
             board,
             current_turn: Turn {
                 player: next_player,
                 valid_moves: Vec::new(),
             },
-            state: GameState::New,
+            phase: initial_phase,
             score: Score::new(black, white),
         };
 
-        game.advance_to_next_turn();
+        game.set_turn_for(next_player);
         if game.current_turn_has_valid_moves() {
             return game;
         }
 
-        game.state = GameState::PlayedAndPassed;
-        game.advance_to_next_turn();
+        game.phase = GamePhase::Playing(TurnType::AfterPass);
+        game.set_turn_for(next_player.opponent());
         if game.current_turn_has_valid_moves() {
             return game;
         }
 
-        game.state = GameState::GameOver;
+        game.phase = GamePhase::GameOver(game.compute_outcome());
         game
+    }
+
+    pub fn mode(&self) -> GameMode {
+        self.mode
+    }
+
+    pub fn total_discs(&self) -> usize {
+        self.score.for_player(Piece::Black) + self.score.for_player(Piece::White)
     }
 
     pub fn board(&self) -> &Board {
@@ -133,23 +235,30 @@ impl Game {
         &self.score
     }
 
-    pub fn state(&self) -> GameState {
-        self.state
+    pub fn phase(&self) -> GamePhase {
+        self.phase
+    }
+
+    pub fn is_game_over(&self) -> bool {
+        matches!(self.phase, GamePhase::GameOver(_))
     }
 
     pub fn outcome(&self) -> Option<GameOutcome> {
-        if self.state != GameState::GameOver {
-            return None;
+        match self.phase {
+            GamePhase::GameOver(outcome) => Some(outcome),
+            _ => None,
         }
+    }
 
+    fn compute_outcome(&self) -> GameOutcome {
         let white = self.score.for_player(Piece::White);
         let black = self.score.for_player(Piece::Black);
 
-        Some(match white.cmp(&black) {
+        match white.cmp(&black) {
             Ordering::Greater => GameOutcome::Winner(Piece::White),
             Ordering::Less => GameOutcome::Winner(Piece::Black),
             Ordering::Equal => GameOutcome::Tie,
-        })
+        }
     }
 
     fn check_move_for(&self, player: Piece, at_coord: Coord) -> MoveResult {
@@ -178,53 +287,73 @@ impl Game {
     }
 
     pub fn try_play(&mut self, move_coord: Coord) -> Result<(), PlayError> {
-        if self.state == GameState::GameOver { return Err(PlayError::GameOver); }
+        if self.is_game_over() {
+            return Err(PlayError::GameOver);
+        }
 
-        if !self.board.is_in_bounds(&move_coord) { return Err(PlayError::OutOfBounds); }
+        if !self.board.is_in_bounds(&move_coord) {
+            return Err(PlayError::OutOfBounds);
+        }
 
-        let confirmed_valid_move = self.current_turn.valid_moves
+        let confirmed_valid_move = self
+            .current_turn
+            .valid_moves
             .iter()
             .find(|mv| *mv.coord() == move_coord)
             .ok_or(PlayError::InvalidMove)?;
 
+        let mover = self.current_turn.player;
+
         // Place the new piece and flip captured pieces
-        let mut coords_to_flip = confirmed_valid_move.changed_coords().clone(); // get pre-calculated coords to flip from valid play
-        coords_to_flip.push(*confirmed_valid_move.coord()); // add the play itself; maybe this should already be inside the coords to flip
-        self.board.set_squares(&coords_to_flip, self.current_turn.player);
+        let mut coords_to_flip = confirmed_valid_move.changed_coords().clone();
+        coords_to_flip.push(*confirmed_valid_move.coord());
+        self.board.set_squares(&coords_to_flip, mover);
 
-        // TODO: determine if this is the best way of keeping track of the score (as you go versus counting)
         let captured_count = confirmed_valid_move.changed_coords().len();
-        self.score.add(self.current_turn.player, captured_count + 1); // Number of opponent pieces captured + the piece placed
-        self.score.subtract(self.current_turn.player.opponent(), captured_count); // Number of pieces captued by player
+        self.score.add(mover, captured_count + 1);
+        self.score.subtract(mover.opponent(), captured_count);
 
-        self.state = GameState::Played;
-        self.advance_to_next_turn();
+        match self.phase {
+            GamePhase::OpeningSetup { placed } => {
+                let next_placed = placed + 1;
+                if next_placed < 4 {
+                    self.phase = GamePhase::OpeningSetup { placed: next_placed };
+                    self.set_turn_for(mover.opponent());
+                    return Ok(());
+                }
+                // 4th setup disc placed: transition explicitly into capturing play.
+                self.phase = GamePhase::Playing(TurnType::Initial);
+                self.set_turn_for(mover.opponent());
+                if self.current_turn_has_valid_moves() {
+                    return Ok(());
+                }
+            }
+            GamePhase::Playing(_) => {
+                self.phase = GamePhase::Playing(TurnType::Regular);
+                self.set_turn_for(mover.opponent());
+                if self.current_turn_has_valid_moves() {
+                    return Ok(());
+                }
+            }
+            GamePhase::GameOver(_) => unreachable!(),
+        }
 
-        if self.current_turn_has_valid_moves() { return Ok(()); }
+        // Opponent has no valid moves -> pass back to `mover`.
+        self.phase = GamePhase::Playing(TurnType::AfterPass);
+        self.set_turn_for(mover);
+        if self.current_turn_has_valid_moves() {
+            return Ok(());
+        }
 
-        // Else, process another turn
-        self.state = GameState::PlayedAndPassed;
-        self.advance_to_next_turn();
-        
-        if self.current_turn_has_valid_moves() { return Ok(()); }
-
-        // Else return GameOver
-        self.state = GameState::GameOver;
+        // Neither player can move -> GameOver.
+        self.phase = GamePhase::GameOver(self.compute_outcome());
         Ok(())
     }
 
-    fn advance_to_next_turn(&mut self) {
-        debug_assert_ne!(self.state, GameState::GameOver, "advance_to_next_turn called in GameOver state");
-
-        let next_turn_player = match self.state {
-            GameState::New => self.current_turn.player,
-            GameState::Played | GameState::PlayedAndPassed => self.current_turn.player.opponent(),
-            GameState::GameOver => unreachable!(),
-        };
-
+    fn set_turn_for(&mut self, player: Piece) {
         self.current_turn = Turn {
-            player: next_turn_player,
-            valid_moves: self.calculate_valid_moves_for(next_turn_player),
+            player,
+            valid_moves: self.calculate_valid_moves_for(player),
         };
     }
 
@@ -234,6 +363,16 @@ impl Game {
 
     fn calculate_valid_moves_for(&self, player: Piece) -> Vec<PositionalOutcome> {
         let mut valid_moves = Vec::new();
+
+        if matches!(self.phase, GamePhase::OpeningSetup { .. }) {
+            for &(row, col) in &REVERSI_CENTER_2X2 {
+                let coord: Coord = (row, col).into();
+                if self.board.square_at(coord) == BoardSquare::Unplayed {
+                    valid_moves.push(PositionalOutcome::new(coord, Vec::new()));
+                }
+            }
+            return valid_moves;
+        }
 
         // for every square in the board, check if playing that move as the current player is possible and cache it in a list of valid moves
         for row in 1..=Board::BOARD_SIZE {
@@ -245,7 +384,7 @@ impl Game {
             }
         }
 
-        valid_moves        
+        valid_moves
     }
 
     fn get_direction_vectors() -> [Vector; 8] {
@@ -307,16 +446,20 @@ impl Error for PlayError {}
 
 #[cfg(test)]
 mod tests {
-    use super::{BoardSquare, Game, GameOutcome, MoveResult, Piece, PositionalOutcome, Score, Turn};
-    use crate::{coord::Coord, game::GameState};
+    use super::{
+        BoardSquare, Game, GameMode, GameOutcome, GamePhase, MoveResult, Piece, PlayError,
+        PositionalOutcome, Score, Turn, TurnType,
+    };
+    use crate::coord::Coord;
 
     #[test]
     fn can_initialize_game() {
         let game = Game::new();
 
-        // Assert first player, which is White
-        assert_eq!(game.current_turn.player, Piece::White);
-        assert_eq!(game.state, GameState::New);
+        // Assert default mode (Ollehto) and first player (Black)
+        assert_eq!(game.mode(), GameMode::Ollehto);
+        assert_eq!(game.current_turn.player, Piece::Black);
+        assert_eq!(game.phase(), GamePhase::Playing(TurnType::Initial));
 
         assert_eq!(game.score.for_player(Piece::White), 2);
         assert_eq!(game.score.for_player(Piece::Black), 2);
@@ -380,16 +523,15 @@ mod tests {
 
         assert!(game.try_play((3, 2).into()).is_ok());
 
-        assert_eq!(game.current_turn.player, Piece::Black);
-
+        assert_eq!(game.current_turn.player, Piece::White);
 
         assert_eq!(
             game.board.get_coord_square_at((3, 3).into()),
-            (Coord::from((3, 3)), BoardSquare::Played(Piece::White))
+            (Coord::from((3, 3)), BoardSquare::Played(Piece::Black))
         );
         assert_eq!(
             game.board.get_coord_square_at((3, 2).into()),
-            (Coord::from((3, 2)), BoardSquare::Played(Piece::White))
+            (Coord::from((3, 2)), BoardSquare::Played(Piece::Black))
         );
     }
 
@@ -441,14 +583,13 @@ mod tests {
     fn played_game_rechecks_available_positions_correctly() {
         let mut game = Game::new();
 
-        assert_eq!(game.current_turn.player, Piece::White);
+        assert_eq!(game.current_turn.player, Piece::Black);
 
         let result = game.try_play((2, 3).into());
         assert!(result.is_ok());
 
         assert_eq!(game.current_turn.valid_moves.len(), 3);
-        assert_eq!(game.current_turn.player, Piece::Black);
-
+        assert_eq!(game.current_turn.player, Piece::White);
 
         assert_eq!(*game.current_turn.valid_moves[0].coord(), Coord::from((2, 2)));
         assert_eq!(*game.current_turn.valid_moves[1].coord(), Coord::from((2, 4)));
@@ -510,7 +651,7 @@ mod tests {
 
         assert_eq!(game.current_turn.player, Piece::White); // after playing, player is still White
 
-        assert_eq!(game.state, GameState::PlayedAndPassed);
+        assert_eq!(game.phase(), GamePhase::Playing(TurnType::AfterPass));
     }
 
     #[test]
@@ -541,7 +682,8 @@ mod tests {
         assert!(result.is_ok());
 
 
-        assert_eq!(game.state, GameState::GameOver);
+        assert!(game.is_game_over());
+        assert!(matches!(game.phase(), GamePhase::GameOver(_)));
     }
 
     #[test]
@@ -549,16 +691,16 @@ mod tests {
         let mut game = Game::new();
 
         // Initial scores: 2 each
-        assert_eq!(game.score.for_player(Piece::White), 2);
         assert_eq!(game.score.for_player(Piece::Black), 2);
+        assert_eq!(game.score.for_player(Piece::White), 2);
 
-        // White plays (3,2), captures 1 black piece at (3,3)
-        // White: 2 + 1 (placed) + 1 (captured) = 4
-        // Black: 2 - 1 (lost) = 1
+        // Black plays (3,2), captures 1 white piece at (3,3)
+        // Black: 2 + 1 (placed) + 1 (captured) = 4
+        // White: 2 - 1 (lost) = 1
         game.try_play((3, 2).into()).unwrap();
 
-        assert_eq!(game.score.for_player(Piece::White), 4);
-        assert_eq!(game.score.for_player(Piece::Black), 1);
+        assert_eq!(game.score.for_player(Piece::Black), 4);
+        assert_eq!(game.score.for_player(Piece::White), 1);
     }
 
     #[test]
@@ -574,7 +716,7 @@ mod tests {
 
         game.try_play((7, 6).into()).unwrap();
 
-        assert_eq!(game.state(), GameState::GameOver);
+        assert_eq!(game.phase(), GamePhase::GameOver(GameOutcome::Winner(Piece::White)));
         assert_eq!(game.outcome(), Some(GameOutcome::Winner(Piece::White)));
     }
 
@@ -592,7 +734,7 @@ mod tests {
 
         // Starting with White: White has a valid move at (0,2)
         let game = Game::from_board(board.clone(), Piece::White);
-        assert_eq!(game.state(), GameState::New);
+        assert_eq!(game.phase(), GamePhase::Playing(TurnType::Initial));
         assert_eq!(game.current_turn().player, Piece::White);
         assert_eq!(game.score().for_player(Piece::Black), 1);
         assert_eq!(game.score().for_player(Piece::White), 1);
@@ -601,14 +743,54 @@ mod tests {
 
         // Starting with Black: Black has no move, so turn passes to White
         let passed = Game::from_board(board, Piece::Black);
-        assert_eq!(passed.state(), GameState::PlayedAndPassed);
+        assert_eq!(passed.phase(), GamePhase::Playing(TurnType::AfterPass));
         assert_eq!(passed.current_turn().player, Piece::White);
 
         // Board where neither player has a move -> GameOver
         let mut over_grid = [[None; 8]; 8];
         over_grid[0][0] = Some(Piece::White);
         let over = Game::from_board(Board::from_pieces(over_grid), Piece::White);
-        assert_eq!(over.state(), GameState::GameOver);
+        assert_eq!(over.phase(), GamePhase::GameOver(GameOutcome::Winner(Piece::White)));
         assert_eq!(over.outcome(), Some(GameOutcome::Winner(Piece::White)));
+    }
+
+    #[test]
+    fn reversi_mode_supports_free_center_opening_both_parallel_and_diagonal() {
+        let mut game = Game::with_mode(GameMode::Reversi);
+        assert_eq!(game.mode(), GameMode::Reversi);
+        assert_eq!(game.current_turn().player, Piece::Black);
+        assert_eq!(game.score().for_player(Piece::Black), 0);
+        assert_eq!(game.score().for_player(Piece::White), 0);
+        assert_eq!(game.phase(), GamePhase::OpeningSetup { placed: 0 });
+        assert_eq!(game.current_turn().valid_moves.len(), 4);
+
+        // Cannot play outside center 2x2 during opening placement
+        assert_eq!(game.try_play((2, 3).into()), Err(PlayError::InvalidMove));
+
+        // Build a PARALLEL setup: B at (3,3), W at (3,4), B at (4,3), W at (4,4)
+        game.try_play((3, 3).into()).unwrap();
+        assert_eq!(game.phase(), GamePhase::OpeningSetup { placed: 1 });
+        assert_eq!(game.score().for_player(Piece::Black), 1);
+        assert_eq!(game.current_turn().player, Piece::White);
+        assert_eq!(game.current_turn().valid_moves.len(), 3);
+
+        game.try_play((3, 4).into()).unwrap();
+        assert_eq!(game.phase(), GamePhase::OpeningSetup { placed: 2 });
+        game.try_play((4, 3).into()).unwrap();
+        assert_eq!(game.phase(), GamePhase::OpeningSetup { placed: 3 });
+        game.try_play((4, 4).into()).unwrap();
+
+        // After 4 discs, transitions explicitly into Playing(TurnType::Initial) for Black!
+        assert_eq!(game.phase(), GamePhase::Playing(TurnType::Initial));
+        assert_eq!(game.score().for_player(Piece::Black), 2);
+        assert_eq!(game.score().for_player(Piece::White), 2);
+        assert_eq!(game.current_turn().player, Piece::Black);
+        assert_eq!(game.current_turn().valid_moves.len(), 4);
+
+        // Black plays (3,5) capturing (3,4)=White via (3,3)=Black -> Regular turn
+        game.try_play((3, 5).into()).unwrap();
+        assert_eq!(game.phase(), GamePhase::Playing(TurnType::Regular));
+        assert_eq!(game.score().for_player(Piece::Black), 4);
+        assert_eq!(game.score().for_player(Piece::White), 1);
     }
 }

@@ -1,5 +1,7 @@
 use std::time::{Duration, Instant};
 
+use reversi_core::GameMode;
+
 use crate::bitboard::{BitIter, BitboardState, CORNERS, C_SQUARES, X_SQUARES};
 use crate::eval::{EvalWeights, Evaluator, SAFE_EDGES};
 use crate::MoveStats;
@@ -222,6 +224,130 @@ impl<E: Evaluator> Searcher<E> {
             nodes: self.nodes,
             is_exact: true,
         }
+    }
+
+    /// Find the best legal move for `state` under the given `GameMode`.
+    /// During the first 4 plies of `GameMode::Reversi` (`disc_count < 4`), searches
+    /// seamlessly through the center 2x2 placements into the capturing midgame.
+    pub fn search_for_mode(&mut self, state: BitboardState, mode: GameMode) -> SearchResult {
+        if mode == GameMode::Reversi && state.disc_count() < 4 {
+            return self.search_reversi_opening(state);
+        }
+        self.search(state)
+    }
+
+    fn search_reversi_opening(&mut self, state: BitboardState) -> SearchResult {
+        let legal = state.legal_moves_for_mode(GameMode::Reversi);
+        if legal == 0 {
+            return SearchResult {
+                best_move: None,
+                score: 0,
+                depth: 0,
+                nodes: 0,
+                is_exact: false,
+            };
+        }
+
+        if legal.count_ones() == 1 {
+            return SearchResult {
+                best_move: Some(legal.trailing_zeros() as u8),
+                score: 0,
+                depth: 1,
+                nodes: 1,
+                is_exact: false,
+            };
+        }
+
+        self.tt.next_generation();
+        self.nodes = 0;
+        self.aborted = false;
+        self.deadline = self.config.time_limit.map(|d| Instant::now() + d);
+
+        let max_d = self.config.max_depth.max(4);
+        let mut best_move = legal.trailing_zeros() as u8;
+        let mut best_score = 0;
+        let mut completed_depth = 0u8;
+
+        for depth in 1..=max_d {
+            let saved_deadline = if depth == 1 { self.deadline.take() } else { None };
+            let mut alpha = -INF;
+            let beta = INF;
+            let mut iter_move = best_move;
+            let mut iter_score = -INF;
+
+            for sq in BitIter(legal) {
+                let next = state.apply_move_for_mode(sq, GameMode::Reversi);
+                let score = -self.negamax_reversi_opening(next, depth - 1, -beta, -alpha);
+                if self.aborted {
+                    break;
+                }
+                if score > iter_score {
+                    iter_score = score;
+                    iter_move = sq;
+                    if score > alpha {
+                        alpha = score;
+                    }
+                }
+            }
+
+            if depth == 1 {
+                self.deadline = saved_deadline;
+            }
+            if self.aborted {
+                break;
+            }
+            best_move = iter_move;
+            best_score = iter_score;
+            completed_depth = depth;
+        }
+
+        SearchResult {
+            best_move: Some(best_move),
+            score: best_score,
+            depth: completed_depth,
+            nodes: self.nodes,
+            is_exact: false,
+        }
+    }
+
+    fn negamax_reversi_opening(
+        &mut self,
+        state: BitboardState,
+        depth: u8,
+        mut alpha: i32,
+        beta: i32,
+    ) -> i32 {
+        if state.disc_count() >= 4 {
+            return self.negamax_midgame(state, depth, alpha, beta, false);
+        }
+
+        self.nodes += 1;
+        if self.check_timeout() {
+            return 0;
+        }
+        if depth == 0 {
+            return 0;
+        }
+
+        let legal = state.legal_moves_for_mode(GameMode::Reversi);
+        let mut best_score = -INF;
+        for sq in BitIter(legal) {
+            let next = state.apply_move_for_mode(sq, GameMode::Reversi);
+            let score = -self.negamax_reversi_opening(next, depth - 1, -beta, -alpha);
+            if self.aborted {
+                return 0;
+            }
+            if score > best_score {
+                best_score = score;
+                if score > alpha {
+                    alpha = score;
+                    if alpha >= beta {
+                        break;
+                    }
+                }
+            }
+        }
+        best_score
     }
 
     /// Find the best legal move for `state`.

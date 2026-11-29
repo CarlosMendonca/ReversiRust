@@ -1,4 +1,4 @@
-use reversi_core::{Coord, Game, GameState};
+use reversi_core::{Coord, Game};
 
 use crate::rng::Rng;
 use crate::AiPlayer;
@@ -43,7 +43,7 @@ impl AiPlayer for RandomAi {
     }
 
     fn choose_move(&mut self, game: &Game) -> Option<Coord> {
-        if game.state() == GameState::GameOver {
+        if game.is_game_over() {
             return None;
         }
         let valid = &game.current_turn().valid_moves;

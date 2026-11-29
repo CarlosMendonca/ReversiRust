@@ -39,7 +39,7 @@ pub struct EvalWeights {
 }
 
 impl EvalWeights {
-    /// Hand-tuned Othello baseline weights for `v1`.
+    /// Hand-tuned Ollehto/Reversi baseline weights for `v1`.
     pub const fn v1_default() -> Self {
         Self {
             phases: [

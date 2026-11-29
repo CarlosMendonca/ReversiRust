@@ -1,4 +1,4 @@
-use reversi_core::{Coord, Game, GameState};
+use reversi_core::{Coord, Game};
 
 use crate::bitboard::{sq_to_coord, BitboardState};
 use crate::patterns::PatternEvaluator;
@@ -45,13 +45,13 @@ impl AiPlayer for V3PatternsAi {
     }
 
     fn choose_move(&mut self, game: &Game) -> Option<Coord> {
-        if game.state() == GameState::GameOver {
+        if game.is_game_over() {
             self.last_stats = None;
             return None;
         }
 
         let state = BitboardState::from_game(game);
-        let result = self.searcher.search(state);
+        let result = self.searcher.search_for_mode(state, game.mode());
         self.last_stats = Some(result.move_stats());
         result.best_move.map(sq_to_coord)
     }
@@ -65,7 +65,7 @@ impl AiPlayer for V3PatternsAi {
 mod tests {
     use std::time::Duration;
 
-    use reversi_core::{Game, GameState, Piece};
+    use reversi_core::{Game, Piece};
 
     use super::*;
 
@@ -81,7 +81,7 @@ mod tests {
         let mut black = V3PatternsAi::with_config(cfg);
         let mut game = Game::new();
 
-        while game.state() != GameState::GameOver {
+        while !game.is_game_over() {
             let mv = match game.current_turn().player {
                 Piece::White => white.choose_move(&game),
                 Piece::Black => black.choose_move(&game),

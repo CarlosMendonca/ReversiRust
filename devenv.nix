@@ -24,6 +24,20 @@ in
   # Required by playdate-bindgen on NixOS so libclang finds glibc headers (stdlib.h).
   env.BINDGEN_EXTRA_CLANG_ARGS = "-isystem ${pkgs.glibc.dev}/include";
 
+  # Containerized Playdate Simulator (Podman/Docker) + native device packaging helpers.
+  scripts.playdate-image.exec = ''
+    PLAYDATE_SDK_VERSION="${sdkVersion}" "$DEVENV_ROOT/playdate-dev.sh" build-image
+  '';
+  scripts.playdate-sim.exec = ''
+    PLAYDATE_SDK_VERSION="${sdkVersion}" "$DEVENV_ROOT/playdate-dev.sh" sim
+  '';
+  scripts.playdate-shell.exec = ''
+    PLAYDATE_SDK_VERSION="${sdkVersion}" "$DEVENV_ROOT/playdate-dev.sh" shell
+  '';
+  scripts.playdate-device.exec = ''
+    (cd "$DEVENV_ROOT/crates/reversi-playdate" && cargo playdate package --device --release)
+  '';
+
   enterShell = ''
     export PLAYDATE_SDK_PATH="$PWD/${sdkDir}"
     export PATH="$HOME/.cargo/bin:$PLAYDATE_SDK_PATH/bin:$PATH"

@@ -106,8 +106,11 @@ case "${1:-}" in
       echo "Run './playdate-dev.sh sim' from a graphical desktop session, or use './playdate-dev.sh build-sim' for a headless build." >&2
       exit 1
     fi
+    # Persist Simulator save data (e.g. highscores.bin) inside gitignored target/container/sim-data.
+    mkdir -p "${PROJECT_DIR}/target/container/sim-data"
     exec "$ENGINE" run --rm -it \
       -v "${PROJECT_DIR}:/workspace:rw" \
+      -v "${PROJECT_DIR}/target/container/sim-data:/opt/playdate-sdk/Disk/Data:rw" \
       "${GUI_FLAGS[@]}" \
       "$IMAGE_NAME" \
       bash -c 'cd crates/reversi-playdate && cargo playdate run'

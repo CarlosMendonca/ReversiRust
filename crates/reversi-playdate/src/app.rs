@@ -4,7 +4,20 @@ use alloc::boxed::Box;
 
 use pd::ffi::LCDFont;
 use reversi_ai::{AiKind, AiPlayer, SearchConfig};
-use reversi_core::{Coord, Game, GameMode, Piece};
+use reversi_core::{Coord, Game, GameMode, GameOutcome, Piece};
+
+use crate::scores::{self, HighScoreTable, NUM_SCORE_SLOTS};
+
+/// Number of high-score rows visible at once on the High Scores screen.
+pub(crate) const SCORES_VISIBLE_ROWS: usize = 6;
+pub(crate) const SCORES_MAX_SCROLL: usize = NUM_SCORE_SLOTS - SCORES_VISIBLE_ROWS;
+
+/// Focusable actions in the High Scores screen footer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HighScoresAction {
+    Back,
+    Reset,
+}
 
 /// Active UI screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,6 +157,11 @@ pub(crate) struct PlaydateApp {
     pub(crate) cursor_col: usize,
     pub(crate) last_move: Option<(Piece, Coord)>,
     pub(crate) invalid_move_frames: u8,
+    pub(crate) new_high_score: bool,
+    pub(crate) high_scores: HighScoreTable,
+    pub(crate) scores_scroll: usize,
+    pub(crate) scores_action: HighScoresAction,
+    pub(crate) scores_confirm_reset: bool,
     pub(crate) font_logo: *mut LCDFont,
     pub(crate) font_title: *mut LCDFont,
     pub(crate) font_body: *mut LCDFont,
@@ -153,6 +171,7 @@ pub(crate) struct PlaydateApp {
 impl PlaydateApp {
     pub(crate) fn new(
         initial_seed: u64,
+        high_scores: HighScoreTable,
         font_logo: *mut LCDFont,
         font_title: *mut LCDFont,
         font_body: *mut LCDFont,
@@ -169,6 +188,11 @@ impl PlaydateApp {
             cursor_col: 2,
             last_move: None,
             invalid_move_frames: 0,
+            new_high_score: false,
+            high_scores,
+            scores_scroll: 0,
+            scores_action: HighScoresAction::Back,
+            scores_confirm_reset: false,
             font_logo,
             font_title,
             font_body,
@@ -205,7 +229,54 @@ impl PlaydateApp {
             MenuItem::NewGame => self.start_new_game(),
             MenuItem::GameMode => self.toggle_mode(),
             MenuItem::Difficulty => self.difficulty = self.difficulty.next(),
-            MenuItem::HighScores => self.screen = Screen::HighScores,
+            MenuItem::HighScores => self.open_high_scores(),
+        }
+    }
+
+    pub(crate) fn open_high_scores(&mut self) {
+        self.scores_scroll = 0;
+        self.scores_action = HighScoresAction::Back;
+        self.scores_confirm_reset = false;
+        self.screen = Screen::HighScores;
+    }
+
+    pub(crate) fn scores_scroll_up(&mut self) {
+        self.scores_confirm_reset = false;
+        self.scores_scroll = self.scores_scroll.saturating_sub(1);
+    }
+
+    pub(crate) fn scores_scroll_down(&mut self) {
+        self.scores_confirm_reset = false;
+        self.scores_scroll = (self.scores_scroll + 1).min(SCORES_MAX_SCROLL);
+    }
+
+    pub(crate) fn scores_toggle_action(&mut self) {
+        self.scores_confirm_reset = false;
+        self.scores_action = match self.scores_action {
+            HighScoresAction::Back => HighScoresAction::Reset,
+            HighScoresAction::Reset => HighScoresAction::Back,
+        };
+    }
+
+    pub(crate) fn scores_confirm(&mut self) {
+        if self.scores_confirm_reset {
+            self.high_scores.reset();
+            self.high_scores.save_to_playdate();
+            self.scores_confirm_reset = false;
+            self.scores_action = HighScoresAction::Back;
+            return;
+        }
+        match self.scores_action {
+            HighScoresAction::Back => self.go_to_main_menu(),
+            HighScoresAction::Reset => self.scores_confirm_reset = true,
+        }
+    }
+
+    pub(crate) fn scores_cancel(&mut self) {
+        if self.scores_confirm_reset {
+            self.scores_confirm_reset = false;
+        } else {
+            self.go_to_main_menu();
         }
     }
 
@@ -235,6 +306,7 @@ impl PlaydateApp {
         self.cursor_col = c;
         self.last_move = None;
         self.invalid_move_frames = 0;
+        self.new_high_score = false;
         self.ai_pending = self.is_ai_turn();
         self.screen = Screen::Playing;
     }
@@ -248,6 +320,7 @@ impl PlaydateApp {
     pub(crate) fn go_to_main_menu(&mut self) {
         self.ai_pending = false;
         self.invalid_move_frames = 0;
+        self.scores_confirm_reset = false;
         self.screen = Screen::Title;
     }
 
@@ -284,6 +357,7 @@ impl PlaydateApp {
             Ok(_) => {
                 self.last_move = Some((player, coord));
                 self.invalid_move_frames = 0;
+                self.check_and_record_high_score();
                 self.ai_pending = self.is_ai_turn();
             }
             Err(_) => {
@@ -309,11 +383,30 @@ impl PlaydateApp {
         if let Some(mv) = chosen {
             if self.game.try_play(mv).is_ok() {
                 self.last_move = Some((player, mv));
+                self.check_and_record_high_score();
             }
         }
 
         // If the human had no legal replies and was forced to pass, schedule the AI's next move
         // on the following frame so the player sees each AI placement clearly.
         self.ai_pending = self.is_ai_turn();
+    }
+
+    fn check_and_record_high_score(&mut self) {
+        if self.ai.is_none() {
+            return;
+        }
+        if self.game.outcome() != Some(GameOutcome::Winner(Piece::Black)) {
+            return;
+        }
+        let player_discs = self.game.score().for_player(Piece::Black) as u8;
+        let date = scores::current_date();
+        if self
+            .high_scores
+            .record_win(self.mode, self.difficulty, player_discs, date)
+        {
+            self.new_high_score = true;
+            self.high_scores.save_to_playdate();
+        }
     }
 }

@@ -12,5 +12,6 @@ extern crate playdate_sys as pd;
 mod app;
 mod init;
 mod render;
+mod scores;
 mod system_menu;
 mod update;

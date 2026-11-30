@@ -6,7 +6,10 @@ use core::fmt::{self, Write};
 use pd::ffi::*;
 use reversi_core::{BoardSquare, Coord, GameMode, GameOutcome, GamePhase, Piece, TurnType};
 
-use crate::app::{MenuItem, PlaydateApp, Screen};
+use crate::app::{
+    HighScoresAction, MenuItem, PlaydateApp, Screen, SCORES_MAX_SCROLL, SCORES_VISIBLE_ROWS,
+};
+use crate::scores::{HighScoreTable, NUM_SCORE_SLOTS};
 
 const SCREEN_W: c_int = 400;
 const SCREEN_H: c_int = 240;
@@ -67,7 +70,7 @@ pub(crate) fn render(app: &PlaydateApp) {
             draw_hud(app);
         }
         Screen::HighScores => {
-            draw_high_scores_placeholder(app);
+            draw_high_scores_screen(app);
         }
     }
 }
@@ -256,6 +259,8 @@ fn draw_hud(app: &PlaydateApp) {
         (true, b"AI THINKING...")
     } else if app.invalid_move_frames > 0 {
         (true, b"INVALID MOVE")
+    } else if app.new_high_score {
+        (true, b"NEW HIGH SCORE!")
     } else {
         match app.game.phase() {
             GamePhase::OpeningSetup { placed } => {
@@ -430,32 +435,160 @@ fn draw_title_screen(app: &PlaydateApp) {
     draw_text_centered(app.font_body, hint, 0, SCREEN_W, 211);
 }
 
-fn draw_high_scores_placeholder(app: &PlaydateApp) {
+fn draw_high_scores_screen(app: &PlaydateApp) {
     let black = LCDSolidColor::kColorBlack as LCDColor;
+
+    // Outer double border.
     unsafe {
         api!(graphics.drawRect)(6, 6, SCREEN_W - 12, SCREEN_H - 12, black);
         api!(graphics.drawRect)(8, 8, SCREEN_W - 16, SCREEN_H - 16, black);
     }
 
-    draw_text_centered(app.font_title, b"HIGH SCORES", 0, SCREEN_W, 44);
-    unsafe {
-        api!(graphics.drawLine)(24, 72, SCREEN_W - 24, 72, 1, black);
-    }
-    draw_text_centered(
-        app.font_body,
-        b"HIGH SCORES TABLE COMING IN PHASE 3",
-        0,
-        SCREEN_W,
-        114,
-    );
+    // Header + scroll position readout.
+    draw_text(app.font_title, b"HIGH SCORES", 18, 12);
+    let first_row = app.scores_scroll + 1;
+    let last_row = (app.scores_scroll + SCORES_VISIBLE_ROWS).min(NUM_SCORE_SLOTS);
+    let mut range_buf = StackStr::<16>::new();
+    let _ = write!(range_buf, "{}-{} / {}", first_row, last_row, NUM_SCORE_SLOTS);
+    draw_text_right(app.font_body, range_buf.as_bytes(), 382, 16);
 
     unsafe {
-        api!(graphics.fillRect)(96, 168, 208, 28, black);
-        let _ = api!(graphics.setDrawMode)(LCDBitmapDrawMode::kDrawModeFillWhite);
+        api!(graphics.drawLine)(16, 35, SCREEN_W - 16, 35, 1, black);
     }
-    draw_text_centered(app.font_body, b"PRESS B FOR MAIN MENU", 96, 208, 176);
+
+    // Table column headers.
+    const COL_MODE: c_int = 18;
+    const COL_DIFF: c_int = 92;
+    const COL_SCORE_RIGHT: c_int = 266;
+    const COL_DATE_RIGHT: c_int = 372;
+
+    draw_text(app.font_body, b"MODE", COL_MODE, 40);
+    draw_text(app.font_body, b"DIFFICULTY", COL_DIFF, 40);
+    draw_text_right(app.font_body, b"BEST", COL_SCORE_RIGHT, 40);
+    draw_text_right(app.font_body, b"DATE", COL_DATE_RIGHT, 40);
+
     unsafe {
-        let _ = api!(graphics.setDrawMode)(LCDBitmapDrawMode::kDrawModeCopy);
+        api!(graphics.drawLine)(16, 55, SCREEN_W - 16, 55, 1, black);
+    }
+
+    // Scrollable rows (6 visible at a time out of 10).
+    const ROWS_TOP: c_int = 59;
+    const ROW_H: c_int = 20;
+
+    for vis_idx in 0..SCORES_VISIBLE_ROWS {
+        let idx = app.scores_scroll + vis_idx;
+        if idx >= NUM_SCORE_SLOTS {
+            break;
+        }
+        let y = ROWS_TOP + (vis_idx as c_int) * ROW_H;
+        let (mode, diff) = HighScoreTable::row_meta(idx);
+        let entry = app.high_scores.entry(idx);
+
+        let mode_str: &[u8] = match mode {
+            GameMode::Ollehto => b"OLLEHTO",
+            GameMode::Reversi => b"REVERSI",
+        };
+        draw_text(app.font_body, mode_str, COL_MODE, y + 3);
+        draw_text(app.font_body, diff.hud_label().as_bytes(), COL_DIFF, y + 3);
+
+        let mut score_buf = StackStr::<12>::new();
+        let mut date_buf = StackStr::<16>::new();
+        if entry.is_set() {
+            let _ = write!(score_buf, "{}/64", entry.score);
+            let _ = write!(
+                date_buf,
+                "{:04}-{:02}-{:02}",
+                entry.date.year, entry.date.month, entry.date.day
+            );
+        } else {
+            let _ = write!(score_buf, "--");
+            let _ = write!(date_buf, "----");
+        }
+        draw_text_right(app.font_body, score_buf.as_bytes(), COL_SCORE_RIGHT, y + 3);
+        draw_text_right(app.font_body, date_buf.as_bytes(), COL_DATE_RIGHT, y + 3);
+    }
+
+    // Vertical scrollbar on the right edge of the table.
+    const SB_X: c_int = 379;
+    const SB_Y: c_int = ROWS_TOP;
+    const SB_W: c_int = 5;
+    const SB_H: c_int = (SCORES_VISIBLE_ROWS as c_int) * ROW_H - 2;
+    let thumb_h = (SB_H * (SCORES_VISIBLE_ROWS as c_int)) / (NUM_SCORE_SLOTS as c_int);
+    let thumb_y = if SCORES_MAX_SCROLL > 0 {
+        SB_Y + ((SB_H - thumb_h) * (app.scores_scroll as c_int)) / (SCORES_MAX_SCROLL as c_int)
+    } else {
+        SB_Y
+    };
+    unsafe {
+        api!(graphics.drawRect)(SB_X, SB_Y, SB_W, SB_H, black);
+        api!(graphics.fillRect)(SB_X, thumb_y, SB_W, thumb_h, black);
+        api!(graphics.drawLine)(16, 183, SCREEN_W - 16, 183, 1, black);
+    }
+
+    // Bottom action bar (or reset confirmation banner).
+    const BTN_Y: c_int = 192;
+    const BTN_H: c_int = 28;
+    if app.scores_confirm_reset {
+        unsafe {
+            api!(graphics.fillRect)(18, BTN_Y, SCREEN_W - 36, BTN_H, black);
+            let _ = api!(graphics.setDrawMode)(LCDBitmapDrawMode::kDrawModeFillWhite);
+        }
+        draw_text_centered(
+            app.font_body,
+            b"RESET ALL SCORES?   A: YES   B: NO",
+            18,
+            SCREEN_W - 36,
+            BTN_Y + 8,
+        );
+        unsafe {
+            let _ = api!(graphics.setDrawMode)(LCDBitmapDrawMode::kDrawModeCopy);
+        }
+    } else {
+        draw_action_button(
+            app.font_body,
+            18,
+            BTN_Y,
+            176,
+            BTN_H,
+            b"BACK TO MENU",
+            app.scores_action == HighScoresAction::Back,
+        );
+        draw_action_button(
+            app.font_body,
+            206,
+            BTN_Y,
+            176,
+            BTN_H,
+            b"RESET SCORES",
+            app.scores_action == HighScoresAction::Reset,
+        );
+    }
+}
+
+fn draw_action_button(
+    font: *mut LCDFont,
+    x: c_int,
+    y: c_int,
+    w: c_int,
+    h: c_int,
+    label: &[u8],
+    selected: bool,
+) {
+    let black = LCDSolidColor::kColorBlack as LCDColor;
+    if selected {
+        unsafe {
+            api!(graphics.fillRect)(x, y, w, h, black);
+            let _ = api!(graphics.setDrawMode)(LCDBitmapDrawMode::kDrawModeFillWhite);
+        }
+        draw_text_centered(font, label, x, w, y + 8);
+        unsafe {
+            let _ = api!(graphics.setDrawMode)(LCDBitmapDrawMode::kDrawModeCopy);
+        }
+    } else {
+        unsafe {
+            api!(graphics.drawRect)(x, y, w, h, black);
+        }
+        draw_text_centered(font, label, x, w, y + 8);
     }
 }
 

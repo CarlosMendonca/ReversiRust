@@ -88,7 +88,15 @@ pub(crate) unsafe extern "C" fn update_handler(state: *mut c_void) -> c_int {
         }
         Screen::HighScores => {
             if b_pushed {
-                app.go_to_main_menu();
+                app.scores_cancel();
+            } else if a_pushed {
+                app.scores_confirm();
+            } else if up_pushed {
+                app.scores_scroll_up();
+            } else if down_pushed {
+                app.scores_scroll_down();
+            } else if left_pushed || right_pushed {
+                app.scores_toggle_action();
             }
             render::render(app);
             1

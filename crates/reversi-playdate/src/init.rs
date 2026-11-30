@@ -8,6 +8,7 @@ use pd::ffi::*;
 use pd::EventLoopCtrl;
 
 use crate::app::PlaydateApp;
+use crate::scores::HighScoreTable;
 use crate::system_menu::{on_main_menu_pressed, on_restart_pressed};
 use crate::update::update_handler;
 
@@ -41,8 +42,10 @@ fn event_handler(_api: NonNull<PlaydateAPI>, event: PDSystemEvent, _arg: u32) ->
             }
 
             let seed = unsafe { api!(system.getCurrentTimeMilliseconds)() } as u64;
+            let high_scores = HighScoreTable::load_from_playdate();
             let state = Box::into_raw(Box::new(PlaydateApp::new(
                 seed,
+                high_scores,
                 font_logo,
                 font_title,
                 font_body,

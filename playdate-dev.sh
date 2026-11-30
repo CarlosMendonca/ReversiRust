@@ -33,33 +33,60 @@ ensure_image() {
 # so this script works on Wayland, X11, and headless SSH sessions alike.
 gui_args() {
   GUI_FLAGS=()
-  if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -n "${WAYLAND_DISPLAY:-}" ] && [ -e "${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}" ]; then
+  HAS_GUI=0
+  local has_wayland=0
+  local has_x11=0
+
+  if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -n "${WAYLAND_DISPLAY:-}" ] && [ -S "${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}" ]; then
+    has_wayland=1
+    HAS_GUI=1
     GUI_FLAGS+=(
-      -v "${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}:${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}:ro"
+      -v "${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}:${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}"
       -e "WAYLAND_DISPLAY=${WAYLAND_DISPLAY}"
       -e "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR}"
     )
   fi
+
   if [ -n "${DISPLAY:-}" ] && [ -d /tmp/.X11-unix ]; then
+    has_x11=1
+    HAS_GUI=1
+    # --net=host keeps the host's hostname so X11 MIT-MAGIC-COOKIE entries in XAUTHORITY match.
     GUI_FLAGS+=(
-      -v "/tmp/.X11-unix:/tmp/.X11-unix:ro"
+      --net=host
+      -v "/tmp/.X11-unix:/tmp/.X11-unix"
       -e "DISPLAY=${DISPLAY}"
     )
-    if [ -n "${XAUTHORITY:-}" ] && [ -f "${XAUTHORITY}" ]; then
+    local xauth_file="${XAUTHORITY:-${HOME}/.Xauthority}"
+    if [ -f "${xauth_file}" ]; then
       GUI_FLAGS+=(
-        -v "${XAUTHORITY}:${XAUTHORITY}:ro"
-        -e "XAUTHORITY=${XAUTHORITY}"
+        -v "${xauth_file}:/tmp/.Xauthority:ro"
+        -e "XAUTHORITY=/tmp/.Xauthority"
       )
     fi
   fi
+
+  if [ "$has_wayland" -eq 1 ] && [ "$has_x11" -eq 1 ]; then
+    GUI_FLAGS+=(-e "GDK_BACKEND=wayland,x11")
+  elif [ "$has_wayland" -eq 1 ]; then
+    GUI_FLAGS+=(-e "GDK_BACKEND=wayland")
+  elif [ "$has_x11" -eq 1 ]; then
+    GUI_FLAGS+=(-e "GDK_BACKEND=x11")
+  fi
+
   if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "${XDG_RUNTIME_DIR}/pulse" ]; then
     GUI_FLAGS+=(
-      -v "${XDG_RUNTIME_DIR}/pulse:${XDG_RUNTIME_DIR}/pulse:ro"
+      -v "${XDG_RUNTIME_DIR}/pulse:${XDG_RUNTIME_DIR}/pulse"
       -e "PULSE_SERVER=unix:${XDG_RUNTIME_DIR}/pulse/native"
     )
   fi
+
   if [ -d /dev/dri ]; then
     GUI_FLAGS+=(-v /dev/dri:/dev/dri)
+  fi
+
+  if [ "$HAS_GUI" -eq 1 ]; then
+    # Prevent SELinux (e.g. Fedora) from blocking Wayland/X11/PulseAudio socket connects.
+    GUI_FLAGS+=(--security-opt label=disable)
   fi
 }
 
@@ -74,6 +101,11 @@ case "${1:-}" in
   sim|run)
     ensure_image
     gui_args
+    if [ "$HAS_GUI" -eq 0 ]; then
+      echo "Error: no Wayland or X11 display socket detected (WAYLAND_DISPLAY='${WAYLAND_DISPLAY:-}', DISPLAY='${DISPLAY:-}', XDG_RUNTIME_DIR='${XDG_RUNTIME_DIR:-}')." >&2
+      echo "Run './playdate-dev.sh sim' from a graphical desktop session, or use './playdate-dev.sh build-sim' for a headless build." >&2
+      exit 1
+    fi
     exec "$ENGINE" run --rm -it \
       -v "${PROJECT_DIR}:/workspace:rw" \
       "${GUI_FLAGS[@]}" \

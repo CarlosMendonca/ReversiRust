@@ -8,7 +8,10 @@ use crate::{AiPlayer, MoveStats};
 /// v3 AI: Bitboard Negamax + Alpha-Beta + TT + Exact Endgame Solver
 /// using Logistello/Edax-style base-3 pattern lookup tables trained via parallel Texel tuning.
 pub struct V3PatternsAi {
+    #[cfg(feature = "std")]
     searcher: Searcher<&'static PatternEvaluator>,
+    #[cfg(not(feature = "std"))]
+    searcher: Searcher<PatternEvaluator>,
     last_stats: Option<MoveStats>,
 }
 
@@ -19,7 +22,10 @@ impl V3PatternsAi {
 
     pub fn with_config(config: SearchConfig) -> Self {
         Self {
+            #[cfg(feature = "std")]
             searcher: Searcher::new(PatternEvaluator::v3_static(), config),
+            #[cfg(not(feature = "std"))]
+            searcher: Searcher::new(PatternEvaluator::v3_owned(), config),
             last_stats: None,
         }
     }
@@ -45,13 +51,24 @@ impl AiPlayer for V3PatternsAi {
     }
 
     fn choose_move(&mut self, game: &Game) -> Option<Coord> {
+        let mut never_stop = || false;
+        self.choose_move_with_stop(game, &mut never_stop)
+    }
+
+    fn choose_move_with_stop(
+        &mut self,
+        game: &Game,
+        should_stop: &mut dyn FnMut() -> bool,
+    ) -> Option<Coord> {
         if game.is_game_over() {
             self.last_stats = None;
             return None;
         }
 
         let state = BitboardState::from_game(game);
-        let result = self.searcher.search_for_mode(state, game.mode());
+        let result = self
+            .searcher
+            .search_for_mode_with_stop(state, game.mode(), should_stop);
         self.last_stats = Some(result.move_stats());
         result.best_move.map(sq_to_coord)
     }
@@ -63,6 +80,7 @@ impl AiPlayer for V3PatternsAi {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "std")]
     use std::time::Duration;
 
     use reversi_core::{Game, Piece};
@@ -73,7 +91,9 @@ mod tests {
     fn v3_loads_embedded_patterns_and_completes_full_game_legally() {
         let cfg = SearchConfig {
             max_depth: 3,
+            #[cfg(feature = "std")]
             time_limit: Some(Duration::from_millis(200)),
+            max_nodes: None,
             endgame_threshold: 8,
             tt_bits: 13,
         };

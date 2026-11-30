@@ -1,0 +1,214 @@
+//! Top-level application state, difficulty tiers, cursor navigation, and turn flow.
+
+use alloc::boxed::Box;
+
+use pd::ffi::LCDFont;
+use reversi_ai::{AiKind, AiPlayer, SearchConfig};
+use reversi_core::{Coord, Game, GameMode, Piece};
+
+/// Active UI screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Screen {
+    Title,
+    Playing,
+    #[allow(dead_code)]
+    HighScores,
+}
+
+/// Opponent tier selectable for a match (5 AI tiers + 2-player hot-seat).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum Difficulty {
+    HotSeat,
+    Random,
+    Easy,
+    Medium,
+    Hard,
+    Master,
+}
+
+impl Difficulty {
+    pub(crate) fn hud_label(self) -> &'static str {
+        match self {
+            Difficulty::HotSeat => "2P HOT-SEAT",
+            Difficulty::Random => "RANDOM AI",
+            Difficulty::Easy => "EASY (V0)",
+            Difficulty::Medium => "MEDIUM (V1)",
+            Difficulty::Hard => "HARD (V2)",
+            Difficulty::Master => "MASTER (V3)",
+        }
+    }
+
+    pub(crate) fn ai_kind(self) -> Option<AiKind> {
+        match self {
+            Difficulty::HotSeat => None,
+            Difficulty::Random => Some(AiKind::Random),
+            Difficulty::Easy => Some(AiKind::V0Heuristic),
+            Difficulty::Medium => Some(AiKind::V1Negamax),
+            Difficulty::Hard => Some(AiKind::V2Texel),
+            Difficulty::Master => Some(AiKind::V3Patterns),
+        }
+    }
+
+    pub(crate) fn search_config(self) -> SearchConfig {
+        match self {
+            Difficulty::Medium => SearchConfig {
+                max_depth: 3,
+                max_nodes: Some(15_000),
+                endgame_threshold: 8,
+                tt_bits: 12,
+            },
+            Difficulty::Hard => SearchConfig {
+                max_depth: 4,
+                max_nodes: Some(35_000),
+                endgame_threshold: 9,
+                tt_bits: 13,
+            },
+            _ => SearchConfig::playdate_default(),
+        }
+    }
+}
+
+/// Complete runtime state owned by the Playdate update callback.
+pub(crate) struct PlaydateApp {
+    pub(crate) screen: Screen,
+    pub(crate) mode: GameMode,
+    pub(crate) difficulty: Difficulty,
+    pub(crate) game: Game,
+    pub(crate) ai: Option<Box<dyn AiPlayer>>,
+    /// Deferred 2-frame AI trigger so the human's move and "THINKING..." banner render first.
+    pub(crate) ai_pending: bool,
+    pub(crate) cursor_row: usize,
+    pub(crate) cursor_col: usize,
+    pub(crate) last_move: Option<Coord>,
+    pub(crate) invalid_move_frames: u8,
+    pub(crate) font_title: *mut LCDFont,
+    pub(crate) font_body: *mut LCDFont,
+    seed_counter: u64,
+}
+
+impl PlaydateApp {
+    pub(crate) fn new(
+        initial_seed: u64,
+        font_title: *mut LCDFont,
+        font_body: *mut LCDFont,
+    ) -> Self {
+        let mut app = Self {
+            // Phase 1 launches directly into the Game Screen so it can be exercised immediately.
+            screen: Screen::Playing,
+            mode: GameMode::Ollehto,
+            difficulty: Difficulty::Medium,
+            game: Game::with_mode(GameMode::Ollehto),
+            ai: None,
+            ai_pending: false,
+            cursor_row: 3,
+            cursor_col: 2,
+            last_move: None,
+            invalid_move_frames: 0,
+            font_title,
+            font_body,
+            seed_counter: initial_seed.max(1),
+        };
+        app.start_new_game();
+        app
+    }
+
+    /// Start a fresh game with the currently selected `mode` and `difficulty`.
+    pub(crate) fn start_new_game(&mut self) {
+        self.game = Game::with_mode(self.mode);
+        self.seed_counter = self.seed_counter.wrapping_add(0x9E37_79B9_7F4A_7C15);
+
+        self.ai = self.difficulty.ai_kind().map(|kind| {
+            kind.build_with_search_config(self.seed_counter, self.difficulty.search_config())
+        });
+
+        let (r, c) = if let Some(first) = self.game.current_turn().valid_moves.first() {
+            let coord = first.coord();
+            (coord.row, coord.col)
+        } else {
+            (3, 3)
+        };
+        self.cursor_row = r;
+        self.cursor_col = c;
+        self.last_move = None;
+        self.invalid_move_frames = 0;
+        self.ai_pending = self.is_ai_turn();
+        self.screen = Screen::Playing;
+    }
+
+    /// Restart the current match using the same mode and difficulty.
+    pub(crate) fn restart_game(&mut self) {
+        self.start_new_game();
+    }
+
+    /// Leave the active board and return to the Main Menu screen.
+    pub(crate) fn go_to_main_menu(&mut self) {
+        self.ai_pending = false;
+        self.invalid_move_frames = 0;
+        self.screen = Screen::Title;
+    }
+
+    /// Move the 8x8 board cursor by `(dr, dc)` with wrap-around at edges (`0 <-> 7`).
+    pub(crate) fn move_cursor(&mut self, dr: isize, dc: isize) {
+        self.cursor_row = ((self.cursor_row as isize) + dr).rem_euclid(8) as usize;
+        self.cursor_col = ((self.cursor_col as isize) + dc).rem_euclid(8) as usize;
+        self.invalid_move_frames = 0;
+    }
+
+    /// Returns true if an AI opponent controls the active side to move.
+    pub(crate) fn is_ai_turn(&self) -> bool {
+        !self.game.is_game_over()
+            && self.ai.is_some()
+            && self.game.current_turn().player == Piece::White
+    }
+
+    /// Confirm the square under the cursor (or start a new game when on GameOver).
+    pub(crate) fn confirm_cursor(&mut self) {
+        if self.game.is_game_over() {
+            self.restart_game();
+            return;
+        }
+        if self.is_ai_turn() {
+            return;
+        }
+
+        let coord = Coord {
+            row: self.cursor_row,
+            col: self.cursor_col,
+        };
+        match self.game.try_play(coord) {
+            Ok(_) => {
+                self.last_move = Some(coord);
+                self.invalid_move_frames = 0;
+                self.ai_pending = self.is_ai_turn();
+            }
+            Err(_) => {
+                self.invalid_move_frames = 20;
+            }
+        }
+    }
+
+    /// Execute one AI move using a platform-provided time/stop predicate.
+    pub(crate) fn run_ai_turn(&mut self, should_stop: &mut dyn FnMut() -> bool) {
+        self.ai_pending = false;
+        if !self.is_ai_turn() {
+            return;
+        }
+
+        let chosen = if let Some(ai) = self.ai.as_mut() {
+            ai.choose_move_with_stop(&self.game, should_stop)
+        } else {
+            None
+        };
+
+        if let Some(mv) = chosen {
+            if self.game.try_play(mv).is_ok() {
+                self.last_move = Some(mv);
+            }
+        }
+
+        // If the human had no legal replies and was forced to pass, schedule the AI's next move
+        // on the following frame so the player sees each AI placement clearly.
+        self.ai_pending = self.is_ai_turn();
+    }
+}

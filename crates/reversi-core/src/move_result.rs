@@ -1,3 +1,5 @@
+use alloc::vec::Vec;
+
 use crate::coord::Coord;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

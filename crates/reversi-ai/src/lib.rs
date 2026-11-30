@@ -1,3 +1,7 @@
+#![cfg_attr(not(feature = "std"), no_std)]
+
+extern crate alloc;
+
 pub mod bitboard;
 pub mod eval;
 pub mod patterns;
@@ -9,6 +13,7 @@ pub mod v1_negamax;
 pub mod v2_texel;
 pub mod v3_patterns;
 
+use alloc::boxed::Box;
 use reversi_core::{Coord, Game};
 
 pub use bitboard::BitboardState;
@@ -42,6 +47,16 @@ pub trait AiPlayer {
 
     /// Choose a legal move for the current turn's player, or `None` if no legal moves exist.
     fn choose_move(&mut self, game: &Game) -> Option<Coord>;
+
+    /// Choose a legal move with a platform-agnostic stop predicate (e.g., Playdate's hardware
+    /// millisecond timer). Defaults to calling `choose_move`.
+    fn choose_move_with_stop(
+        &mut self,
+        game: &Game,
+        _should_stop: &mut dyn FnMut() -> bool,
+    ) -> Option<Coord> {
+        self.choose_move(game)
+    }
 
     /// Optional telemetry from the most recent `choose_move` call.
     fn last_move_stats(&self) -> Option<MoveStats> {
@@ -174,7 +189,9 @@ mod tests {
 
         let fast_cfg = SearchConfig {
             max_depth: 2,
+            #[cfg(feature = "std")]
             time_limit: None,
+            max_nodes: None,
             endgame_threshold: 6,
             tt_bits: 12,
         };

@@ -1,3 +1,6 @@
+use alloc::vec;
+use alloc::vec::Vec;
+#[cfg(feature = "std")]
 use std::sync::OnceLock;
 
 use crate::bitboard::BitboardState;
@@ -351,15 +354,20 @@ pub struct PatternEvaluator {
 }
 
 static V3_EMBEDDED_BYTES: &[u8] = include_bytes!("../data/v3_patterns.bin");
+#[cfg(feature = "std")]
 static V3_SINGLETON: OnceLock<PatternEvaluator> = OnceLock::new();
 
 impl PatternEvaluator {
-    /// Returns the compiled-in trained `v3` pattern evaluator (decoded once and shared).
+    /// Returns the compiled-in trained `v3` pattern evaluator (decoded once and shared on `std`).
+    #[cfg(feature = "std")]
     pub fn v3_static() -> &'static PatternEvaluator {
-        V3_SINGLETON.get_or_init(|| {
-            PatternEvaluator::from_bytes(V3_EMBEDDED_BYTES)
-                .expect("embedded v3_patterns.bin must be valid")
-        })
+        V3_SINGLETON.get_or_init(|| Self::v3_owned())
+    }
+
+    /// Decodes the compiled-in trained `v3` pattern evaluator into an owned instance (`no_std`-compatible).
+    pub fn v3_owned() -> PatternEvaluator {
+        PatternEvaluator::from_bytes(V3_EMBEDDED_BYTES)
+            .expect("embedded v3_patterns.bin must be valid")
     }
 
     pub fn from_tables(

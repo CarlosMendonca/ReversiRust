@@ -1,3 +1,5 @@
+use alloc::vec::Vec;
+
 use reversi_core::{Board, Coord, Game, GamePhase, PositionalOutcome, TurnType};
 
 use crate::rng::Rng;

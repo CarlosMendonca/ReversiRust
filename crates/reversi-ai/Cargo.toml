@@ -3,5 +3,9 @@ name = "reversi-ai"
 version = "0.1.0"
 edition = "2018"
 
+[features]
+default = ["std"]
+std = ["reversi-core/std"]
+
 [dependencies]
-reversi-core = { path = "../reversi-core" }
+reversi-core = { path = "../reversi-core", default-features = false }

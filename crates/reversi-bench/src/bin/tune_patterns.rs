@@ -139,6 +139,7 @@ fn generate_games<E: Evaluator + Clone + Send + Sync>(
     let search_cfg = SearchConfig {
         max_depth: cfg.depth,
         time_limit: None,
+        max_nodes: None,
         endgame_threshold: cfg.endgame,
         tt_bits: 14,
     };

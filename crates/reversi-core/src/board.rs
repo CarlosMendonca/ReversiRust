@@ -1,11 +1,9 @@
-use array2d::Array2D;
-
 use crate::coord::{Coord, Vector};
 use crate::piece::{BoardSquare, Piece};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Board {
-    squares: Array2D<BoardSquare>,
+    squares: [[BoardSquare; Board::BOARD_SIZE]; Board::BOARD_SIZE],
 }
 
 impl Board {
@@ -16,10 +14,10 @@ impl Board {
     pub fn new() -> Board {
         let mut board = Board::empty();
 
-        board.squares[(3, 3)] = BoardSquare::Played(Piece::White);
-        board.squares[(4, 4)] = BoardSquare::Played(Piece::White);
-        board.squares[(3, 4)] = BoardSquare::Played(Piece::Black);
-        board.squares[(4, 3)] = BoardSquare::Played(Piece::Black);
+        board.squares[3][3] = BoardSquare::Played(Piece::White);
+        board.squares[4][4] = BoardSquare::Played(Piece::White);
+        board.squares[3][4] = BoardSquare::Played(Piece::Black);
+        board.squares[4][3] = BoardSquare::Played(Piece::Black);
 
         board
     }
@@ -27,19 +25,17 @@ impl Board {
     /// Creates an empty 8x8 board (used for the opening phase of classic Reversi).
     pub fn empty() -> Board {
         Board {
-            squares: Array2D::filled_with(BoardSquare::Unplayed, Board::BOARD_SIZE, Board::BOARD_SIZE),
+            squares: [[BoardSquare::Unplayed; Board::BOARD_SIZE]; Board::BOARD_SIZE],
         }
     }
 
     pub fn from_pieces(pieces: [[Option<Piece>; Board::BOARD_SIZE]; Board::BOARD_SIZE]) -> Board {
-        let mut board = Board {
-            squares: Array2D::filled_with(BoardSquare::Unplayed, Board::BOARD_SIZE, Board::BOARD_SIZE),
-        };
+        let mut board = Board::empty();
 
         for (row_idx, row) in pieces.iter().enumerate() {
             for (col_idx, cell) in row.iter().enumerate() {
                 if let Some(piece) = cell {
-                    board.squares[(row_idx, col_idx)] = BoardSquare::Played(*piece);
+                    board.squares[row_idx][col_idx] = BoardSquare::Played(*piece);
                 }
             }
         }
@@ -52,7 +48,7 @@ impl Board {
     }
 
     pub fn is_in_bounds(&self, coord: &Coord) -> bool {
-        coord.row < self.squares.num_rows() && coord.col < self.squares.num_columns()
+        coord.row < Board::BOARD_SIZE && coord.col < Board::BOARD_SIZE
     }
 
     pub fn square_at(&self, coord: Coord) -> BoardSquare {
@@ -60,7 +56,7 @@ impl Board {
     }
 
     pub fn rows(&self) -> impl Iterator<Item = impl Iterator<Item = BoardSquare> + '_> + '_ {
-        self.squares.rows_iter().map(|row| row.copied())
+        self.squares.iter().map(|row| row.iter().copied())
     }
 
     pub fn get_coord_square_at(&self, coord: Coord) -> (Coord, BoardSquare) {
@@ -68,10 +64,15 @@ impl Board {
     }
 
     // This method will fail catastrophically for big board sizes (isize::MAX+1)!
-    pub fn get_coord_square_towards(&self, coord: Coord, vector: Vector, hops: usize) -> (Coord, BoardSquare) {
+    pub fn get_coord_square_towards(
+        &self,
+        coord: Coord,
+        vector: Vector,
+        hops: usize,
+    ) -> (Coord, BoardSquare) {
         match coord.towards(&vector, hops) {
-            Some(dest) if dest.row < self.squares.num_rows() && dest.col < self.squares.num_columns() => {
-                (dest, self.squares[(dest.row, dest.col)])
+            Some(dest) if dest.row < Board::BOARD_SIZE && dest.col < Board::BOARD_SIZE => {
+                (dest, self.squares[dest.row][dest.col])
             }
             _ => (coord, BoardSquare::OutOfBounds),
         }
@@ -80,9 +81,9 @@ impl Board {
     // This is a naive method that could put the board in an invalid state,
     // which is okay because it optimizes the code by avoiding roundtrips and
     // makes it so that the Board doesn't know the rules of the game
-    pub(crate) fn set_squares(&mut self, coords: &Vec<Coord>, player: Piece) {
+    pub(crate) fn set_squares(&mut self, coords: &[Coord], player: Piece) {
         for coord in coords {
-            self.squares[(coord.row, coord.col)] = BoardSquare::Played(player);
+            self.squares[coord.row][coord.col] = BoardSquare::Played(player);
         }
     }
 }
@@ -95,6 +96,8 @@ impl Default for Board {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec::Vec;
+
     use super::{Board, BoardSquare, Piece};
     use crate::coord::Coord;
 
@@ -103,14 +106,14 @@ mod tests {
         let board = Board::new();
 
         // Asserting standard Ollehto initial positions
-        assert_eq!(board.squares[(3, 3)], BoardSquare::Played(Piece::White));
-        assert_eq!(board.squares[(4, 4)], BoardSquare::Played(Piece::White));
-        assert_eq!(board.squares[(3, 4)], BoardSquare::Played(Piece::Black));
-        assert_eq!(board.squares[(4, 3)], BoardSquare::Played(Piece::Black));
+        assert_eq!(board.squares[3][3], BoardSquare::Played(Piece::White));
+        assert_eq!(board.squares[4][4], BoardSquare::Played(Piece::White));
+        assert_eq!(board.squares[3][4], BoardSquare::Played(Piece::Black));
+        assert_eq!(board.squares[4][3], BoardSquare::Played(Piece::Black));
 
         // Asserting board size, which must be 8 to avoid problems with isize <-> conversions
-        assert_eq!(board.squares.num_columns(), 8);
-        assert_eq!(board.squares.num_rows(), 8);
+        assert_eq!(board.squares.len(), 8);
+        assert_eq!(board.squares[0].len(), 8);
 
         let empty = Board::empty();
         assert_eq!(empty.square_at((3, 3).into()), BoardSquare::Unplayed);
@@ -126,8 +129,8 @@ mod tests {
 
         board.set_squares(coords, Piece::Black);
 
-        assert_eq!(board.squares[(3, 2)], BoardSquare::Played(Piece::Black));
-        assert_eq!(board.squares[(3, 3)], BoardSquare::Played(Piece::Black));
+        assert_eq!(board.squares[3][2], BoardSquare::Played(Piece::Black));
+        assert_eq!(board.squares[3][3], BoardSquare::Played(Piece::Black));
     }
 
     #[test]
@@ -135,9 +138,9 @@ mod tests {
         let board = Board::new();
 
         // Valid coordinates
-        assert!(board.is_in_bounds(&(0, 0).into()));  // top-left corner
-        assert!(board.is_in_bounds(&(7, 7).into()));  // bottom-right corner
-        assert!(board.is_in_bounds(&(3, 4).into()));  // center
+        assert!(board.is_in_bounds(&(0, 0).into())); // top-left corner
+        assert!(board.is_in_bounds(&(7, 7).into())); // bottom-right corner
+        assert!(board.is_in_bounds(&(3, 4).into())); // center
 
         // Out of bounds
         assert!(!board.is_in_bounds(&(8, 0).into())); // one past last row
@@ -150,8 +153,14 @@ mod tests {
         let board = Board::new();
 
         assert_eq!(board.size(), 8);
-        assert_eq!(board.square_at((3, 3).into()), BoardSquare::Played(Piece::White));
-        assert_eq!(board.square_at((3, 4).into()), BoardSquare::Played(Piece::Black));
+        assert_eq!(
+            board.square_at((3, 3).into()),
+            BoardSquare::Played(Piece::White)
+        );
+        assert_eq!(
+            board.square_at((3, 4).into()),
+            BoardSquare::Played(Piece::Black)
+        );
         assert_eq!(board.square_at((0, 0).into()), BoardSquare::Unplayed);
         assert_eq!(board.square_at((8, 8).into()), BoardSquare::OutOfBounds);
 

@@ -365,6 +365,8 @@ impl Iterator for BitIter {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec::Vec;
+
     use reversi_core::{Board, Game, GamePhase, Piece, TurnType};
 
     use crate::rng::Rng;

@@ -42,6 +42,7 @@ impl Default for ArenaConfig {
             search: SearchConfig {
                 max_depth: 6,
                 time_limit: None,
+                max_nodes: None,
                 endgame_threshold: 12,
                 tt_bits: 16,
             },

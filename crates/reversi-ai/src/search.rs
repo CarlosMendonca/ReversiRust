@@ -1,3 +1,6 @@
+use alloc::vec;
+use alloc::vec::Vec;
+#[cfg(feature = "std")]
 use std::time::{Duration, Instant};
 
 use reversi_core::GameMode;
@@ -107,18 +110,38 @@ pub struct SearchConfig {
     /// Maximum iterative-deepening midgame depth.
     pub max_depth: u8,
     /// Optional wall-clock budget per move (`None` = fixed-depth search).
+    #[cfg(feature = "std")]
     pub time_limit: Option<Duration>,
+    /// Optional node budget per move (`None` = unbounded by node count).
+    pub max_nodes: Option<u64>,
     /// Number of empty squares at or below which the exact endgame solver activates.
     pub endgame_threshold: u32,
     /// Power-of-two exponent for transposition table size (e.g. 17 => 131,072 entries = 2 MiB).
     pub tt_bits: u32,
 }
 
+impl SearchConfig {
+    /// Tuned defaults for constrained targets like the Panic Playdate
+    /// (168 MHz Cortex-M7, 16 MB RAM).
+    pub fn playdate_default() -> Self {
+        Self {
+            max_depth: 5,
+            #[cfg(feature = "std")]
+            time_limit: None,
+            max_nodes: Some(60_000),
+            endgame_threshold: 10,
+            tt_bits: 13,
+        }
+    }
+}
+
 impl Default for SearchConfig {
     fn default() -> Self {
         Self {
             max_depth: 8,
+            #[cfg(feature = "std")]
             time_limit: Some(Duration::from_millis(75)),
+            max_nodes: None,
             endgame_threshold: 12,
             tt_bits: 17,
         }
@@ -150,7 +173,9 @@ pub struct Searcher<E: Evaluator = EvalWeights> {
     evaluator: E,
     config: SearchConfig,
     nodes: u64,
+    #[cfg(feature = "std")]
     deadline: Option<Instant>,
+    node_limit: Option<u64>,
     aborted: bool,
 }
 
@@ -161,7 +186,9 @@ impl<E: Evaluator> Searcher<E> {
             evaluator,
             config,
             nodes: 0,
+            #[cfg(feature = "std")]
             deadline: None,
+            node_limit: None,
             aborted: false,
         }
     }
@@ -171,16 +198,27 @@ impl<E: Evaluator> Searcher<E> {
     }
 
     #[inline(always)]
-    fn check_timeout(&mut self) -> bool {
+    fn check_timeout(&mut self, should_stop: &mut dyn FnMut() -> bool) -> bool {
         if self.aborted {
             return true;
         }
         if (self.nodes & 2047) == 0 {
+            if let Some(limit) = self.node_limit {
+                if self.nodes >= limit {
+                    self.aborted = true;
+                    return true;
+                }
+            }
+            #[cfg(feature = "std")]
             if let Some(deadline) = self.deadline {
                 if Instant::now() >= deadline {
                     self.aborted = true;
                     return true;
                 }
+            }
+            if should_stop() {
+                self.aborted = true;
+                return true;
             }
         }
         false
@@ -189,6 +227,7 @@ impl<E: Evaluator> Searcher<E> {
     /// Run an exact endgame solve (returning the true final disc differential * ENDGAME_SCORE_SCALE),
     /// even when only a single legal move exists. Useful for verification and training data labeling.
     pub fn solve_endgame(&mut self, state: BitboardState) -> SearchResult {
+        let mut never_stop = || false;
         let legal = state.legal_moves();
         if legal == 0 {
             let score = if state.is_terminal() {
@@ -197,8 +236,12 @@ impl<E: Evaluator> Searcher<E> {
                 self.tt.next_generation();
                 self.nodes = 0;
                 self.aborted = false;
-                self.deadline = None;
-                -self.negamax_endgame(state.pass(), -INF, INF, true)
+                #[cfg(feature = "std")]
+                {
+                    self.deadline = None;
+                }
+                self.node_limit = None;
+                -self.negamax_endgame(state.pass(), -INF, INF, true, &mut never_stop)
             };
             return SearchResult {
                 best_move: None,
@@ -212,10 +255,14 @@ impl<E: Evaluator> Searcher<E> {
         self.tt.next_generation();
         self.nodes = 0;
         self.aborted = false;
-        self.deadline = None;
+        #[cfg(feature = "std")]
+        {
+            self.deadline = None;
+        }
+        self.node_limit = None;
 
         let (best_move, score) = self
-            .search_root_endgame(state, legal, NO_MOVE)
+            .search_root_endgame(state, legal, NO_MOVE, &mut never_stop)
             .expect("unbounded endgame solve cannot abort");
         SearchResult {
             best_move: Some(best_move),
@@ -230,13 +277,29 @@ impl<E: Evaluator> Searcher<E> {
     /// During the first 4 plies of `GameMode::Reversi` (`disc_count < 4`), searches
     /// seamlessly through the center 2x2 placements into the capturing midgame.
     pub fn search_for_mode(&mut self, state: BitboardState, mode: GameMode) -> SearchResult {
-        if mode == GameMode::Reversi && state.disc_count() < 4 {
-            return self.search_reversi_opening(state);
-        }
-        self.search(state)
+        let mut never_stop = || false;
+        self.search_for_mode_with_stop(state, mode, &mut never_stop)
     }
 
-    fn search_reversi_opening(&mut self, state: BitboardState) -> SearchResult {
+    /// Like `search_for_mode`, but accepts a platform-agnostic stop predicate polled every
+    /// 2048 nodes (useful on `no_std` targets such as the Panic Playdate).
+    pub fn search_for_mode_with_stop(
+        &mut self,
+        state: BitboardState,
+        mode: GameMode,
+        should_stop: &mut dyn FnMut() -> bool,
+    ) -> SearchResult {
+        if mode == GameMode::Reversi && state.disc_count() < 4 {
+            return self.search_reversi_opening_with_stop(state, should_stop);
+        }
+        self.search_with_stop(state, should_stop)
+    }
+
+    fn search_reversi_opening_with_stop(
+        &mut self,
+        state: BitboardState,
+        should_stop: &mut dyn FnMut() -> bool,
+    ) -> SearchResult {
         let legal = state.legal_moves_for_mode(GameMode::Reversi);
         if legal == 0 {
             return SearchResult {
@@ -261,7 +324,11 @@ impl<E: Evaluator> Searcher<E> {
         self.tt.next_generation();
         self.nodes = 0;
         self.aborted = false;
-        self.deadline = self.config.time_limit.map(|d| Instant::now() + d);
+        #[cfg(feature = "std")]
+        {
+            self.deadline = self.config.time_limit.map(|d| Instant::now() + d);
+        }
+        self.node_limit = self.config.max_nodes;
 
         let max_d = self.config.max_depth.max(4);
         let mut best_move = legal.trailing_zeros() as u8;
@@ -269,7 +336,16 @@ impl<E: Evaluator> Searcher<E> {
         let mut completed_depth = 0u8;
 
         for depth in 1..=max_d {
+            #[cfg(feature = "std")]
             let saved_deadline = if depth == 1 { self.deadline.take() } else { None };
+            let saved_node_limit = if depth == 1 { self.node_limit.take() } else { None };
+            let mut never_stop = || false;
+            let stop_cb: &mut dyn FnMut() -> bool = if depth == 1 {
+                &mut never_stop
+            } else {
+                should_stop
+            };
+
             let mut alpha = -INF;
             let beta = INF;
             let mut iter_move = best_move;
@@ -277,7 +353,7 @@ impl<E: Evaluator> Searcher<E> {
 
             for sq in BitIter(legal) {
                 let next = state.apply_move_for_mode(sq, GameMode::Reversi);
-                let score = -self.negamax_reversi_opening(next, depth - 1, -beta, -alpha);
+                let score = -self.negamax_reversi_opening(next, depth - 1, -beta, -alpha, stop_cb);
                 if self.aborted {
                     break;
                 }
@@ -291,7 +367,11 @@ impl<E: Evaluator> Searcher<E> {
             }
 
             if depth == 1 {
-                self.deadline = saved_deadline;
+                #[cfg(feature = "std")]
+                {
+                    self.deadline = saved_deadline;
+                }
+                self.node_limit = saved_node_limit;
             }
             if self.aborted {
                 break;
@@ -316,13 +396,14 @@ impl<E: Evaluator> Searcher<E> {
         depth: u8,
         mut alpha: i32,
         beta: i32,
+        should_stop: &mut dyn FnMut() -> bool,
     ) -> i32 {
         if state.disc_count() >= 4 {
-            return self.negamax_midgame(state, depth, alpha, beta, false);
+            return self.negamax_midgame(state, depth, alpha, beta, false, should_stop);
         }
 
         self.nodes += 1;
-        if self.check_timeout() {
+        if self.check_timeout(should_stop) {
             return 0;
         }
         if depth == 0 {
@@ -333,7 +414,7 @@ impl<E: Evaluator> Searcher<E> {
         let mut best_score = -INF;
         for sq in BitIter(legal) {
             let next = state.apply_move_for_mode(sq, GameMode::Reversi);
-            let score = -self.negamax_reversi_opening(next, depth - 1, -beta, -alpha);
+            let score = -self.negamax_reversi_opening(next, depth - 1, -beta, -alpha, should_stop);
             if self.aborted {
                 return 0;
             }
@@ -352,6 +433,16 @@ impl<E: Evaluator> Searcher<E> {
 
     /// Find the best legal move for `state`.
     pub fn search(&mut self, state: BitboardState) -> SearchResult {
+        let mut never_stop = || false;
+        self.search_with_stop(state, &mut never_stop)
+    }
+
+    /// Find the best legal move for `state`, polling `should_stop` every 2048 nodes.
+    pub fn search_with_stop(
+        &mut self,
+        state: BitboardState,
+        should_stop: &mut dyn FnMut() -> bool,
+    ) -> SearchResult {
         let legal = state.legal_moves();
         if legal == 0 {
             return SearchResult {
@@ -377,14 +468,29 @@ impl<E: Evaluator> Searcher<E> {
         self.tt.next_generation();
         self.nodes = 0;
         self.aborted = false;
-        self.deadline = self.config.time_limit.map(|d| Instant::now() + d);
+        #[cfg(feature = "std")]
+        {
+            self.deadline = self.config.time_limit.map(|d| Instant::now() + d);
+        }
+        self.node_limit = self.config.max_nodes;
 
         let empty = state.empty_count();
 
         // Exact endgame solver when remaining empty squares <= threshold.
         if empty <= self.config.endgame_threshold {
-            // First do a quick depth-1 fallback so even an immediate timeout has a legal move.
-            let (fallback_move, fallback_score) = self.search_root_midgame(state, legal, 1, NO_MOVE);
+            // First do a quick depth-1 fallback without aborting so even an immediate timeout has a legal move.
+            #[cfg(feature = "std")]
+            let saved_deadline = self.deadline.take();
+            let saved_node_limit = self.node_limit.take();
+            let mut never_stop = || false;
+            let (fallback_move, fallback_score) =
+                self.search_root_midgame(state, legal, 1, NO_MOVE, &mut never_stop);
+            #[cfg(feature = "std")]
+            {
+                self.deadline = saved_deadline;
+            }
+            self.node_limit = saved_node_limit;
+
             let mut best_move = fallback_move;
             let mut best_score = fallback_score;
             let mut completed_depth = 1u8;
@@ -392,7 +498,7 @@ impl<E: Evaluator> Searcher<E> {
 
             if !self.aborted {
                 if let Some((eg_move, eg_score)) =
-                    self.search_root_endgame(state, legal, best_move)
+                    self.search_root_endgame(state, legal, best_move, should_stop)
                 {
                     best_move = eg_move;
                     best_score = eg_score;
@@ -418,10 +524,24 @@ impl<E: Evaluator> Searcher<E> {
 
         for depth in 1..=max_d {
             // Always complete depth 1 without timeout abort so we always have a solid move.
+            #[cfg(feature = "std")]
             let saved_deadline = if depth == 1 { self.deadline.take() } else { None };
-            let (iter_move, iter_score) = self.search_root_midgame(state, legal, depth, best_move);
+            let saved_node_limit = if depth == 1 { self.node_limit.take() } else { None };
+            let mut never_stop = || false;
+            let stop_cb: &mut dyn FnMut() -> bool = if depth == 1 {
+                &mut never_stop
+            } else {
+                should_stop
+            };
+
+            let (iter_move, iter_score) =
+                self.search_root_midgame(state, legal, depth, best_move, stop_cb);
             if depth == 1 {
-                self.deadline = saved_deadline;
+                #[cfg(feature = "std")]
+                {
+                    self.deadline = saved_deadline;
+                }
+                self.node_limit = saved_node_limit;
             }
 
             if self.aborted {
@@ -453,6 +573,7 @@ impl<E: Evaluator> Searcher<E> {
         legal: u64,
         depth: u8,
         prev_best: u8,
+        should_stop: &mut dyn FnMut() -> bool,
     ) -> (u8, i32) {
         let mut moves = [0u8; 34];
         let count = order_moves_midgame(state, legal, prev_best, &mut moves);
@@ -464,7 +585,7 @@ impl<E: Evaluator> Searcher<E> {
 
         for &sq in &moves[..count] {
             let next = state.apply_move(sq);
-            let score = -self.negamax_midgame(next, depth - 1, -beta, -alpha, false);
+            let score = -self.negamax_midgame(next, depth - 1, -beta, -alpha, false, should_stop);
             if self.aborted {
                 return (best_move, best_score);
             }
@@ -489,9 +610,10 @@ impl<E: Evaluator> Searcher<E> {
         mut alpha: i32,
         mut beta: i32,
         prev_passed: bool,
+        should_stop: &mut dyn FnMut() -> bool,
     ) -> i32 {
         self.nodes += 1;
-        if self.check_timeout() {
+        if self.check_timeout(should_stop) {
             return 0;
         }
 
@@ -532,7 +654,7 @@ impl<E: Evaluator> Searcher<E> {
             if passed.legal_moves() == 0 {
                 return state.disc_diff() * ENDGAME_SCORE_SCALE;
             }
-            return -self.negamax_midgame(passed, depth, -beta, -alpha, true);
+            return -self.negamax_midgame(passed, depth, -beta, -alpha, true, should_stop);
         }
 
         if depth == 0 {
@@ -547,7 +669,7 @@ impl<E: Evaluator> Searcher<E> {
 
         for &sq in &moves[..count] {
             let next = state.apply_move(sq);
-            let score = -self.negamax_midgame(next, depth - 1, -beta, -alpha, false);
+            let score = -self.negamax_midgame(next, depth - 1, -beta, -alpha, false, should_stop);
             if self.aborted {
                 return 0;
             }
@@ -580,6 +702,7 @@ impl<E: Evaluator> Searcher<E> {
         state: BitboardState,
         legal: u64,
         hint_move: u8,
+        should_stop: &mut dyn FnMut() -> bool,
     ) -> Option<(u8, i32)> {
         let mut moves = [0u8; 34];
         let count = order_moves_endgame(state, legal, hint_move, &mut moves);
@@ -591,7 +714,7 @@ impl<E: Evaluator> Searcher<E> {
 
         for &sq in &moves[..count] {
             let next = state.apply_move(sq);
-            let score = -self.negamax_endgame(next, -beta, -alpha, false);
+            let score = -self.negamax_endgame(next, -beta, -alpha, false, should_stop);
             if self.aborted {
                 return None;
             }
@@ -621,9 +744,10 @@ impl<E: Evaluator> Searcher<E> {
         mut alpha: i32,
         mut beta: i32,
         prev_passed: bool,
+        should_stop: &mut dyn FnMut() -> bool,
     ) -> i32 {
         self.nodes += 1;
-        if self.check_timeout() {
+        if self.check_timeout(should_stop) {
             return 0;
         }
 
@@ -671,7 +795,7 @@ impl<E: Evaluator> Searcher<E> {
             if passed.legal_moves() == 0 {
                 return state.disc_diff() * ENDGAME_SCORE_SCALE;
             }
-            return -self.negamax_endgame(passed, -beta, -alpha, true);
+            return -self.negamax_endgame(passed, -beta, -alpha, true, should_stop);
         }
 
         let mut best_score = -INF;
@@ -681,7 +805,7 @@ impl<E: Evaluator> Searcher<E> {
             // Very shallow endgame: avoid move-ordering overhead, iterate bits directly.
             for sq in BitIter(legal) {
                 let next = state.apply_move(sq);
-                let score = -self.negamax_endgame(next, -beta, -alpha, false);
+                let score = -self.negamax_endgame(next, -beta, -alpha, false, should_stop);
                 if self.aborted {
                     return 0;
                 }
@@ -703,7 +827,7 @@ impl<E: Evaluator> Searcher<E> {
 
             for &sq in &moves[..count] {
                 let next = state.apply_move(sq);
-                let score = -self.negamax_endgame(next, -beta, -alpha, false);
+                let score = -self.negamax_endgame(next, -beta, -alpha, false, should_stop);
                 if self.aborted {
                     return 0;
                 }
@@ -887,7 +1011,9 @@ mod tests {
                 EvalWeights::v1_default(),
                 SearchConfig {
                     max_depth: 8,
+                    #[cfg(feature = "std")]
                     time_limit: None,
+                    max_nodes: None,
                     endgame_threshold: 10,
                     tt_bits: 14,
                 },
@@ -915,7 +1041,9 @@ mod tests {
             EvalWeights::v1_default(),
             SearchConfig {
                 max_depth: 4,
+                #[cfg(feature = "std")]
                 time_limit: None,
+                max_nodes: None,
                 endgame_threshold: 10,
                 tt_bits: 14,
             },

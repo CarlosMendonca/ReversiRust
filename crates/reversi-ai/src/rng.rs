@@ -1,26 +1,34 @@
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use core::sync::atomic::{AtomicU32, Ordering};
 
-static ENTROPY_COUNTER: AtomicU64 = AtomicU64::new(1);
+static ENTROPY_COUNTER: AtomicU32 = AtomicU32::new(1);
 
-/// Lightweight SplitMix64 PRNG with zero external dependencies.
+/// Lightweight SplitMix64 PRNG with zero external dependencies (`no_std`-compatible).
 #[derive(Debug, Clone)]
 pub(crate) struct Rng {
     state: u64,
 }
 
 impl Rng {
+    #[cfg(feature = "std")]
     pub(crate) fn from_entropy() -> Self {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
         let mut hasher = RandomState::new().build_hasher();
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
-        let counter = ENTROPY_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let counter = ENTROPY_COUNTER.fetch_add(1, Ordering::Relaxed) as u64;
         hasher.write_u64(nanos ^ counter.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         Self::with_seed(hasher.finish())
+    }
+
+    #[cfg(not(feature = "std"))]
+    pub(crate) fn from_entropy() -> Self {
+        let counter = ENTROPY_COUNTER.fetch_add(1, Ordering::Relaxed) as u64;
+        Self::with_seed(counter.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03)
     }
 
     pub(crate) fn with_seed(seed: u64) -> Self {

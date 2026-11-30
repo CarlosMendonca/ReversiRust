@@ -45,13 +45,24 @@ impl AiPlayer for V2TexelAi {
     }
 
     fn choose_move(&mut self, game: &Game) -> Option<Coord> {
+        let mut never_stop = || false;
+        self.choose_move_with_stop(game, &mut never_stop)
+    }
+
+    fn choose_move_with_stop(
+        &mut self,
+        game: &Game,
+        should_stop: &mut dyn FnMut() -> bool,
+    ) -> Option<Coord> {
         if game.is_game_over() {
             self.last_stats = None;
             return None;
         }
 
         let state = BitboardState::from_game(game);
-        let result = self.searcher.search_for_mode(state, game.mode());
+        let result = self
+            .searcher
+            .search_for_mode_with_stop(state, game.mode(), should_stop);
         self.last_stats = Some(result.move_stats());
         result.best_move.map(sq_to_coord)
     }
@@ -63,6 +74,7 @@ impl AiPlayer for V2TexelAi {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "std")]
     use std::time::Duration;
 
     use reversi_core::{Game, Piece};
@@ -73,7 +85,9 @@ mod tests {
     fn v2_completes_full_game_legally_and_reports_stats() {
         let cfg = SearchConfig {
             max_depth: 3,
+            #[cfg(feature = "std")]
             time_limit: Some(Duration::from_millis(200)),
+            max_nodes: None,
             endgame_threshold: 8,
             tt_bits: 13,
         };

@@ -3,5 +3,8 @@ name = "reversi-core"
 version = "0.1.0"
 edition = "2018"
 
+[features]
+default = ["std"]
+std = []
+
 [dependencies]
-array2d = "0.2.1"

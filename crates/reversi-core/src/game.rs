@@ -1,6 +1,7 @@
-use std::cmp::Ordering;
-use std::error::Error;
-use std::fmt;
+use alloc::vec::Vec;
+use core::cmp::Ordering;
+use core::error::Error;
+use core::fmt;
 
 use crate::board::Board;
 use crate::coord::{Coord, Vector};
@@ -35,10 +36,13 @@ impl GameMode {
     }
 
     pub fn from_id(s: &str) -> Option<GameMode> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "ollehto" => Some(GameMode::Ollehto),
-            "reversi" => Some(GameMode::Reversi),
-            _ => None,
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("ollehto") {
+            Some(GameMode::Ollehto)
+        } else if trimmed.eq_ignore_ascii_case("reversi") {
+            Some(GameMode::Reversi)
+        } else {
+            None
         }
     }
 }
@@ -446,6 +450,9 @@ impl Error for PlayError {}
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+    use alloc::vec::Vec;
+
     use super::{
         BoardSquare, Game, GameMode, GameOutcome, GamePhase, MoveResult, Piece, PlayError,
         PositionalOutcome, Score, Turn, TurnType,

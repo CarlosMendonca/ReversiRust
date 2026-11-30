@@ -5,9 +5,20 @@ members = [
     "crates/reversi-ai",
     "crates/reversi-cli",
     "crates/reversi-bench",
+    "crates/reversi-playdate",
 ]
+# Keep `reversi-playdate` out of `default-members` because its `no_std`
+# `playdate-sys` lang items (`#[panic_handler]` / `#[alloc_error_handler]`)
+# conflict with `std` crates when checked/built in the same graph.
 default-members = [
     "crates/reversi-core",
     "crates/reversi-ai",
     "crates/reversi-cli",
 ]
+
+# Patch playdate-sys + bindgen sub-crates to the same git revision so
+# `playdate-bindgen-cfg` versions stay mutually consistent.
+[patch.crates-io]
+playdate-sys = { git = "https://github.com/boozook/playdate", branch = "main" }
+playdate-bindgen = { git = "https://github.com/boozook/playdate", branch = "main" }
+playdate-bindgen-cfg = { git = "https://github.com/boozook/playdate", branch = "main" }

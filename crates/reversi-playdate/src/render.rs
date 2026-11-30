@@ -6,7 +6,7 @@ use core::fmt::{self, Write};
 use pd::ffi::*;
 use reversi_core::{BoardSquare, Coord, GameMode, GameOutcome, GamePhase, Piece, TurnType};
 
-use crate::app::{PlaydateApp, Screen};
+use crate::app::{MenuItem, PlaydateApp, Screen};
 
 const SCREEN_W: c_int = 400;
 const SCREEN_H: c_int = 240;
@@ -59,12 +59,15 @@ pub(crate) fn render(app: &PlaydateApp) {
     }
 
     match app.screen {
+        Screen::Title => {
+            draw_title_screen(app);
+        }
         Screen::Playing => {
             draw_board(app);
             draw_hud(app);
         }
-        Screen::Title | Screen::HighScores => {
-            draw_title_placeholder(app);
+        Screen::HighScores => {
+            draw_high_scores_placeholder(app);
         }
     }
 }
@@ -303,33 +306,154 @@ fn draw_hud(app: &PlaydateApp) {
     draw_text(app.font_body, b"B: MAIN MENU", HUD_X, 215);
 }
 
-fn draw_title_placeholder(app: &PlaydateApp) {
+fn draw_mini_disc_emblem(x: c_int, y: c_int) {
+    let black = LCDSolidColor::kColorBlack as LCDColor;
+    let white = LCDSolidColor::kColorWhite as LCDColor;
+    // 2x2 iconic center cross: White on TL/BR, Black on TR/BL.
+    unsafe {
+        api!(graphics.fillEllipse)(x, y, 13, 13, 0.0, 0.0, white);
+        api!(graphics.drawEllipse)(x, y, 13, 13, 2, 0.0, 0.0, black);
+        api!(graphics.fillEllipse)(x + 15, y, 13, 13, 0.0, 0.0, black);
+        api!(graphics.fillEllipse)(x, y + 15, 13, 13, 0.0, 0.0, black);
+        api!(graphics.fillEllipse)(x + 15, y + 15, 13, 13, 0.0, 0.0, white);
+        api!(graphics.drawEllipse)(x + 15, y + 15, 13, 13, 2, 0.0, 0.0, black);
+    }
+}
+
+fn draw_title_screen(app: &PlaydateApp) {
+    let black = LCDSolidColor::kColorBlack as LCDColor;
+    let white = LCDSolidColor::kColorWhite as LCDColor;
+
+    // Outer frame.
+    unsafe {
+        api!(graphics.drawRect)(6, 6, SCREEN_W - 12, SCREEN_H - 12, black);
+        api!(graphics.drawRect)(8, 8, SCREEN_W - 16, SCREEN_H - 16, black);
+    }
+
+    // Top title banner with flanking 2x2 disc emblems.
+    draw_mini_disc_emblem(24, 21);
+    draw_mini_disc_emblem(SCREEN_W - 24 - 28, 21);
+
+    let logo_font = if !app.font_logo.is_null() {
+        app.font_logo
+    } else {
+        app.font_title
+    };
+    draw_text_centered(logo_font, b"REVERSI", 0, SCREEN_W, 16);
+    draw_text_centered(app.font_body, b"OLLEHTO & CLASSIC REVERSI", 0, SCREEN_W, 44);
+
+    unsafe {
+        api!(graphics.drawLine)(20, 64, SCREEN_W - 20, 64, 1, black);
+    }
+
+    // 4-item vertical main menu.
+    const MENU_X: c_int = 28;
+    const MENU_W: c_int = SCREEN_W - 56;
+    const MENU_RIGHT: c_int = MENU_X + MENU_W - 12;
+    const ROW_H: c_int = 26;
+    const ROW_STRIDE: c_int = 30;
+    const MENU_Y: c_int = 74;
+
+    for (idx, &item) in MenuItem::ALL.iter().enumerate() {
+        let y = MENU_Y + (idx as c_int) * ROW_STRIDE;
+        let selected = app.menu_selected == item;
+
+        if selected {
+            unsafe {
+                api!(graphics.fillRect)(MENU_X, y, MENU_W, ROW_H, black);
+                api!(graphics.fillTriangle)(
+                    MENU_X + 10,
+                    y + 7,
+                    MENU_X + 10,
+                    y + 19,
+                    MENU_X + 18,
+                    y + 13,
+                    white,
+                );
+                let _ = api!(graphics.setDrawMode)(LCDBitmapDrawMode::kDrawModeFillWhite);
+            }
+        } else {
+            unsafe {
+                let _ = api!(graphics.setDrawMode)(LCDBitmapDrawMode::kDrawModeCopy);
+            }
+        }
+
+        let label: &[u8] = match item {
+            MenuItem::NewGame => b"NEW GAME",
+            MenuItem::GameMode => b"GAME MODE",
+            MenuItem::Difficulty => b"DIFFICULTY",
+            MenuItem::HighScores => b"HIGH SCORES",
+        };
+        draw_text(app.font_body, label, MENU_X + 26, y + 7);
+
+        let mut val_buf = StackStr::<32>::new();
+        match item {
+            MenuItem::NewGame => {
+                let _ = write!(val_buf, "PLAY >");
+            }
+            MenuItem::GameMode => {
+                let mode_name = match app.mode {
+                    GameMode::Ollehto => "OLLEHTO",
+                    GameMode::Reversi => "REVERSI",
+                };
+                let _ = write!(val_buf, "< {} >", mode_name);
+            }
+            MenuItem::Difficulty => {
+                let _ = write!(val_buf, "< {} >", app.difficulty.hud_label());
+            }
+            MenuItem::HighScores => {
+                let _ = write!(val_buf, "VIEW >");
+            }
+        }
+        draw_text_right(app.font_body, val_buf.as_bytes(), MENU_RIGHT, y + 7);
+
+        if selected {
+            unsafe {
+                let _ = api!(graphics.setDrawMode)(LCDBitmapDrawMode::kDrawModeCopy);
+            }
+        }
+    }
+
+    // Bottom context-sensitive footer hint.
+    unsafe {
+        api!(graphics.drawLine)(20, 202, SCREEN_W - 20, 202, 1, black);
+    }
+    let hint: &[u8] = match app.menu_selected {
+        MenuItem::NewGame => b"A: START   |   UP/DOWN: MOVE",
+        MenuItem::GameMode => match app.mode {
+            GameMode::Ollehto => b"L/R: CHANGE  |  4 DISCS PRE-PLACED",
+            GameMode::Reversi => b"L/R: CHANGE  |  FREE 4-DISC SETUP",
+        },
+        MenuItem::Difficulty => b"L/R: CHANGE  |  5 AI TIERS + 2P",
+        MenuItem::HighScores => b"A: VIEW BEST SCORES",
+    };
+    draw_text_centered(app.font_body, hint, 0, SCREEN_W, 211);
+}
+
+fn draw_high_scores_placeholder(app: &PlaydateApp) {
     let black = LCDSolidColor::kColorBlack as LCDColor;
     unsafe {
-        api!(graphics.drawRect)(16, 16, SCREEN_W - 32, SCREEN_H - 32, black);
-        api!(graphics.drawRect)(18, 18, SCREEN_W - 36, SCREEN_H - 36, black);
+        api!(graphics.drawRect)(6, 6, SCREEN_W - 12, SCREEN_H - 12, black);
+        api!(graphics.drawRect)(8, 8, SCREEN_W - 16, SCREEN_H - 16, black);
     }
 
-    draw_text_centered(app.font_title, b"REVERSI / OLLEHTO", 0, SCREEN_W, 52);
-    draw_text_centered(app.font_body, b"MAIN MENU (PHASE 2 COMING SOON)", 0, SCREEN_W, 82);
-
-    let mut mode_buf = StackStr::<32>::new();
-    let mode_name = match app.mode {
-        GameMode::Ollehto => "OLLEHTO",
-        GameMode::Reversi => "REVERSI",
-    };
-    let _ = write!(mode_buf, "MODE: {}", mode_name);
-    draw_text_centered(app.font_body, mode_buf.as_bytes(), 0, SCREEN_W, 118);
-
-    let mut diff_buf = StackStr::<32>::new();
-    let _ = write!(diff_buf, "LEVEL: {}", app.difficulty.hud_label());
-    draw_text_centered(app.font_body, diff_buf.as_bytes(), 0, SCREEN_W, 138);
+    draw_text_centered(app.font_title, b"HIGH SCORES", 0, SCREEN_W, 44);
+    unsafe {
+        api!(graphics.drawLine)(24, 72, SCREEN_W - 24, 72, 1, black);
+    }
+    draw_text_centered(
+        app.font_body,
+        b"HIGH SCORES TABLE COMING IN PHASE 3",
+        0,
+        SCREEN_W,
+        114,
+    );
 
     unsafe {
-        api!(graphics.fillRect)(110, 174, 180, 28, black);
+        api!(graphics.fillRect)(96, 168, 208, 28, black);
         let _ = api!(graphics.setDrawMode)(LCDBitmapDrawMode::kDrawModeFillWhite);
     }
-    draw_text_centered(app.font_body, b"PRESS A TO PLAY", 110, 180, 182);
+    draw_text_centered(app.font_body, b"PRESS B FOR MAIN MENU", 96, 208, 176);
     unsafe {
         let _ = api!(graphics.setDrawMode)(LCDBitmapDrawMode::kDrawModeCopy);
     }

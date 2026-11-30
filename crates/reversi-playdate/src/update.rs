@@ -24,17 +24,26 @@ pub(crate) unsafe extern "C" fn update_handler(state: *mut c_void) -> c_int {
     let left_pushed = (pushed.0 & PDButtons::kButtonLeft.0) != 0;
     let right_pushed = (pushed.0 & PDButtons::kButtonRight.0) != 0;
     let a_pushed = (pushed.0 & PDButtons::kButtonA.0) != 0;
-    let a_released = (released.0 & PDButtons::kButtonA.0) != 0;
     let b_pushed = (pushed.0 & PDButtons::kButtonB.0) != 0;
 
     match app.screen {
         Screen::Title => {
-            // Activate on A release so the press doesn't bleed into the first frame of Playing.
-            if a_released {
-                app.start_new_game();
-                render::render(app);
-                return 1;
+            if up_pushed {
+                app.menu_up();
+            } else if down_pushed {
+                app.menu_down();
             }
+
+            if left_pushed {
+                app.menu_left();
+            } else if right_pushed {
+                app.menu_right();
+            }
+
+            if a_pushed {
+                app.menu_confirm();
+            }
+
             render::render(app);
             1
         }

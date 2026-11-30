@@ -33,6 +33,7 @@ fn event_handler(_api: NonNull<PlaydateAPI>, event: PDSystemEvent, _arg: u32) ->
 
             unsafe { api!(display.setRefreshRate)(30.0) };
 
+            let font_logo = load_system_font(c"/System/Fonts/Roobert-20-Medium.pft");
             let font_title = load_system_font(c"/System/Fonts/Asheville-Sans-14-Bold.pft");
             let font_body = load_system_font(c"/System/Fonts/Roobert-10-Bold.pft");
             if !font_body.is_null() {
@@ -40,7 +41,12 @@ fn event_handler(_api: NonNull<PlaydateAPI>, event: PDSystemEvent, _arg: u32) ->
             }
 
             let seed = unsafe { api!(system.getCurrentTimeMilliseconds)() } as u64;
-            let state = Box::into_raw(Box::new(PlaydateApp::new(seed, font_title, font_body)));
+            let state = Box::into_raw(Box::new(PlaydateApp::new(
+                seed,
+                font_logo,
+                font_title,
+                font_body,
+            )));
 
             unsafe {
                 api!(system.addMenuItem)(

@@ -11,13 +11,46 @@ use reversi_core::{Coord, Game, GameMode, Piece};
 pub(crate) enum Screen {
     Title,
     Playing,
-    #[allow(dead_code)]
     HighScores,
+}
+
+/// Items on the Main Menu (Title screen).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MenuItem {
+    NewGame,
+    GameMode,
+    Difficulty,
+    HighScores,
+}
+
+impl MenuItem {
+    pub(crate) const ALL: &'static [MenuItem] = &[
+        MenuItem::NewGame,
+        MenuItem::GameMode,
+        MenuItem::Difficulty,
+        MenuItem::HighScores,
+    ];
+
+    fn index(self) -> usize {
+        match self {
+            MenuItem::NewGame => 0,
+            MenuItem::GameMode => 1,
+            MenuItem::Difficulty => 2,
+            MenuItem::HighScores => 3,
+        }
+    }
+
+    pub(crate) fn next(self) -> Self {
+        Self::ALL[(self.index() + 1) % Self::ALL.len()]
+    }
+
+    pub(crate) fn prev(self) -> Self {
+        Self::ALL[(self.index() + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
 }
 
 /// Opponent tier selectable for a match (5 AI tiers + 2-player hot-seat).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) enum Difficulty {
     HotSeat,
     Random,
@@ -28,6 +61,34 @@ pub(crate) enum Difficulty {
 }
 
 impl Difficulty {
+    pub(crate) const ALL: &'static [Difficulty] = &[
+        Difficulty::HotSeat,
+        Difficulty::Random,
+        Difficulty::Easy,
+        Difficulty::Medium,
+        Difficulty::Hard,
+        Difficulty::Master,
+    ];
+
+    fn index(self) -> usize {
+        match self {
+            Difficulty::HotSeat => 0,
+            Difficulty::Random => 1,
+            Difficulty::Easy => 2,
+            Difficulty::Medium => 3,
+            Difficulty::Hard => 4,
+            Difficulty::Master => 5,
+        }
+    }
+
+    pub(crate) fn next(self) -> Self {
+        Self::ALL[(self.index() + 1) % Self::ALL.len()]
+    }
+
+    pub(crate) fn prev(self) -> Self {
+        Self::ALL[(self.index() + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+
     pub(crate) fn hud_label(self) -> &'static str {
         match self {
             Difficulty::HotSeat => "2P HOT-SEAT",
@@ -72,6 +133,7 @@ impl Difficulty {
 /// Complete runtime state owned by the Playdate update callback.
 pub(crate) struct PlaydateApp {
     pub(crate) screen: Screen,
+    pub(crate) menu_selected: MenuItem,
     pub(crate) mode: GameMode,
     pub(crate) difficulty: Difficulty,
     pub(crate) game: Game,
@@ -82,6 +144,7 @@ pub(crate) struct PlaydateApp {
     pub(crate) cursor_col: usize,
     pub(crate) last_move: Option<(Piece, Coord)>,
     pub(crate) invalid_move_frames: u8,
+    pub(crate) font_logo: *mut LCDFont,
     pub(crate) font_title: *mut LCDFont,
     pub(crate) font_body: *mut LCDFont,
     seed_counter: u64,
@@ -90,12 +153,13 @@ pub(crate) struct PlaydateApp {
 impl PlaydateApp {
     pub(crate) fn new(
         initial_seed: u64,
+        font_logo: *mut LCDFont,
         font_title: *mut LCDFont,
         font_body: *mut LCDFont,
     ) -> Self {
-        let mut app = Self {
-            // Phase 1 launches directly into the Game Screen so it can be exercised immediately.
-            screen: Screen::Playing,
+        Self {
+            screen: Screen::Title,
+            menu_selected: MenuItem::NewGame,
             mode: GameMode::Ollehto,
             difficulty: Difficulty::Medium,
             game: Game::with_mode(GameMode::Ollehto),
@@ -105,12 +169,51 @@ impl PlaydateApp {
             cursor_col: 2,
             last_move: None,
             invalid_move_frames: 0,
+            font_logo,
             font_title,
             font_body,
             seed_counter: initial_seed.max(1),
+        }
+    }
+
+    pub(crate) fn menu_up(&mut self) {
+        self.menu_selected = self.menu_selected.prev();
+    }
+
+    pub(crate) fn menu_down(&mut self) {
+        self.menu_selected = self.menu_selected.next();
+    }
+
+    pub(crate) fn menu_left(&mut self) {
+        match self.menu_selected {
+            MenuItem::GameMode => self.toggle_mode(),
+            MenuItem::Difficulty => self.difficulty = self.difficulty.prev(),
+            MenuItem::NewGame | MenuItem::HighScores => {}
+        }
+    }
+
+    pub(crate) fn menu_right(&mut self) {
+        match self.menu_selected {
+            MenuItem::GameMode => self.toggle_mode(),
+            MenuItem::Difficulty => self.difficulty = self.difficulty.next(),
+            MenuItem::NewGame | MenuItem::HighScores => {}
+        }
+    }
+
+    pub(crate) fn menu_confirm(&mut self) {
+        match self.menu_selected {
+            MenuItem::NewGame => self.start_new_game(),
+            MenuItem::GameMode => self.toggle_mode(),
+            MenuItem::Difficulty => self.difficulty = self.difficulty.next(),
+            MenuItem::HighScores => self.screen = Screen::HighScores,
+        }
+    }
+
+    fn toggle_mode(&mut self) {
+        self.mode = match self.mode {
+            GameMode::Ollehto => GameMode::Reversi,
+            GameMode::Reversi => GameMode::Ollehto,
         };
-        app.start_new_game();
-        app
     }
 
     /// Start a fresh game with the currently selected `mode` and `difficulty`.

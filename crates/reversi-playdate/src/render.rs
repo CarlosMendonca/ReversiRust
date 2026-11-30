@@ -134,19 +134,13 @@ fn draw_board(app: &PlaydateApp) {
                 BoardSquare::Unplayed | BoardSquare::OutOfBounds => {}
             }
 
-            // Highlight the most recently placed move with 4 corner triangles + a center pip.
+            // Highlight the most recently placed move with 4 corner triangles.
             if last_coord == Some(coord) {
-                let pip_color = match sq {
-                    BoardSquare::Played(Piece::Black) => white,
-                    BoardSquare::Played(Piece::White) => black,
-                    _ => black,
-                };
                 unsafe {
                     api!(graphics.fillTriangle)(cx + 2, cy + 2, cx + 7, cy + 2, cx + 2, cy + 7, black);
                     api!(graphics.fillTriangle)(cx + 26, cy + 2, cx + 21, cy + 2, cx + 26, cy + 7, black);
                     api!(graphics.fillTriangle)(cx + 2, cy + 26, cx + 7, cy + 26, cx + 2, cy + 21, black);
                     api!(graphics.fillTriangle)(cx + 26, cy + 26, cx + 21, cy + 26, cx + 26, cy + 21, black);
-                    api!(graphics.fillRect)(cx + 12, cy + 12, 5, 5, pip_color);
                 }
             }
         }

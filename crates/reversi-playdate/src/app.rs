@@ -80,7 +80,7 @@ pub(crate) struct PlaydateApp {
     pub(crate) ai_pending: bool,
     pub(crate) cursor_row: usize,
     pub(crate) cursor_col: usize,
-    pub(crate) last_move: Option<Coord>,
+    pub(crate) last_move: Option<(Piece, Coord)>,
     pub(crate) invalid_move_frames: u8,
     pub(crate) font_title: *mut LCDFont,
     pub(crate) font_body: *mut LCDFont,
@@ -172,13 +172,14 @@ impl PlaydateApp {
             return;
         }
 
+        let player = self.game.current_turn().player;
         let coord = Coord {
             row: self.cursor_row,
             col: self.cursor_col,
         };
         match self.game.try_play(coord) {
             Ok(_) => {
-                self.last_move = Some(coord);
+                self.last_move = Some((player, coord));
                 self.invalid_move_frames = 0;
                 self.ai_pending = self.is_ai_turn();
             }
@@ -195,6 +196,7 @@ impl PlaydateApp {
             return;
         }
 
+        let player = self.game.current_turn().player;
         let chosen = if let Some(ai) = self.ai.as_mut() {
             ai.choose_move_with_stop(&self.game, should_stop)
         } else {
@@ -203,7 +205,7 @@ impl PlaydateApp {
 
         if let Some(mv) = chosen {
             if self.game.try_play(mv).is_ok() {
-                self.last_move = Some(mv);
+                self.last_move = Some((player, mv));
             }
         }
 

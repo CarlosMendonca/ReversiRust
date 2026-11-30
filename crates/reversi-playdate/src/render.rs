@@ -11,9 +11,9 @@ use crate::app::{PlaydateApp, Screen};
 const SCREEN_W: c_int = 400;
 const SCREEN_H: c_int = 240;
 
-// 8x8 board geometry on the left side: 8 * 28 = 224 px with 8 px margins.
+// 8x8 board geometry on the left side: 8 * 28 = 224 px (outer grid spans 225 px inclusive).
 const BOARD_X: c_int = 8;
-const BOARD_Y: c_int = 8;
+const BOARD_Y: c_int = 7;
 const CELL_SIZE: c_int = 28;
 const BOARD_SIZE: c_int = CELL_SIZE * 8; // 224
 
@@ -73,10 +73,10 @@ fn draw_board(app: &PlaydateApp) {
     let black = LCDSolidColor::kColorBlack as LCDColor;
     let white = LCDSolidColor::kColorWhite as LCDColor;
 
-    // 2px outer border framing the 8x8 grid.
+    // 2px outer border framing the 8x8 grid (grid lines sit at BOARD_X + 0..=8 * CELL_SIZE).
     unsafe {
-        api!(graphics.drawRect)(BOARD_X - 1, BOARD_Y - 1, BOARD_SIZE + 2, BOARD_SIZE + 2, black);
-        api!(graphics.drawRect)(BOARD_X, BOARD_Y, BOARD_SIZE, BOARD_SIZE, black);
+        api!(graphics.drawRect)(BOARD_X - 1, BOARD_Y - 1, BOARD_SIZE + 3, BOARD_SIZE + 3, black);
+        api!(graphics.drawRect)(BOARD_X, BOARD_Y, BOARD_SIZE + 1, BOARD_SIZE + 1, black);
     }
 
     // Interior grid lines.
@@ -110,12 +110,13 @@ fn draw_board(app: &PlaydateApp) {
             let cx = BOARD_X + (coord.col as c_int) * CELL_SIZE;
             let cy = BOARD_Y + (coord.row as c_int) * CELL_SIZE;
             unsafe {
-                api!(graphics.fillEllipse)(cx + 12, cy + 12, 4, 4, 0.0, 0.0, black);
+                api!(graphics.fillEllipse)(cx + 12, cy + 12, 5, 5, 0.0, 0.0, black);
             }
         }
     }
 
-    // Pieces on the 8x8 board.
+    // Pieces on the 8x8 board (27x27 interior per cell, 21x21 centered disc).
+    let last_coord = app.last_move.map(|(_, c)| c);
     for row in 0..8 {
         for col in 0..8 {
             let coord = Coord { row, col };
@@ -124,36 +125,40 @@ fn draw_board(app: &PlaydateApp) {
             let (_, sq) = app.game.board().get_coord_square_at(coord);
             match sq {
                 BoardSquare::Played(Piece::Black) => unsafe {
-                    api!(graphics.fillEllipse)(cx + 4, cy + 4, 20, 20, 0.0, 0.0, black);
+                    api!(graphics.fillEllipse)(cx + 4, cy + 4, 21, 21, 0.0, 0.0, black);
                 },
                 BoardSquare::Played(Piece::White) => unsafe {
-                    api!(graphics.fillEllipse)(cx + 4, cy + 4, 20, 20, 0.0, 0.0, white);
-                    api!(graphics.drawEllipse)(cx + 4, cy + 4, 20, 20, 2, 0.0, 0.0, black);
+                    api!(graphics.fillEllipse)(cx + 4, cy + 4, 21, 21, 0.0, 0.0, white);
+                    api!(graphics.drawEllipse)(cx + 4, cy + 4, 21, 21, 2, 0.0, 0.0, black);
                 },
                 BoardSquare::Unplayed | BoardSquare::OutOfBounds => {}
             }
 
-            // Mark the most recently placed disc with a small contrasting center dot.
-            if app.last_move == Some(coord) {
-                let dot_color = match sq {
+            // Highlight the most recently placed move with 4 corner triangles + a center pip.
+            if last_coord == Some(coord) {
+                let pip_color = match sq {
                     BoardSquare::Played(Piece::Black) => white,
                     BoardSquare::Played(Piece::White) => black,
                     _ => black,
                 };
                 unsafe {
-                    api!(graphics.fillEllipse)(cx + 12, cy + 12, 4, 4, 0.0, 0.0, dot_color);
+                    api!(graphics.fillTriangle)(cx + 2, cy + 2, cx + 7, cy + 2, cx + 2, cy + 7, black);
+                    api!(graphics.fillTriangle)(cx + 26, cy + 2, cx + 21, cy + 2, cx + 26, cy + 7, black);
+                    api!(graphics.fillTriangle)(cx + 2, cy + 26, cx + 7, cy + 26, cx + 2, cy + 21, black);
+                    api!(graphics.fillTriangle)(cx + 26, cy + 26, cx + 21, cy + 26, cx + 26, cy + 21, black);
+                    api!(graphics.fillRect)(cx + 12, cy + 12, 5, 5, pip_color);
                 }
             }
         }
     }
 
-    // Bold 2px selection cursor frame sitting cleanly outside the 20x20 disc area.
+    // Bold 2px selection cursor frame flush against all 4 interior edges (`cx+1..=cx+27`).
     if !app.game.is_game_over() {
         let cur_x = BOARD_X + (app.cursor_col as c_int) * CELL_SIZE;
         let cur_y = BOARD_Y + (app.cursor_row as c_int) * CELL_SIZE;
         unsafe {
-            api!(graphics.drawRect)(cur_x + 1, cur_y + 1, CELL_SIZE - 2, CELL_SIZE - 2, black);
-            api!(graphics.drawRect)(cur_x + 2, cur_y + 2, CELL_SIZE - 4, CELL_SIZE - 4, black);
+            api!(graphics.drawRect)(cur_x + 1, cur_y + 1, CELL_SIZE - 1, CELL_SIZE - 1, black);
+            api!(graphics.drawRect)(cur_x + 2, cur_y + 2, CELL_SIZE - 3, CELL_SIZE - 3, black);
         }
     }
 }
@@ -168,8 +173,8 @@ fn draw_hud(app: &PlaydateApp) {
         GameMode::Reversi => b"REVERSI",
     };
     draw_text(app.font_title, mode_text, HUD_X, 6);
-    draw_text(app.font_body, app.difficulty.hud_label().as_bytes(), HUD_X, 26);
-    draw_divider(43);
+    draw_text(app.font_body, app.difficulty.hud_label().as_bytes(), HUD_X, 24);
+    draw_divider(40);
 
     // 2. Current Turn (or Final Result Header).
     let turn_label: &[u8] = if app.game.is_game_over() {
@@ -177,7 +182,7 @@ fn draw_hud(app: &PlaydateApp) {
     } else {
         b"CURRENT TURN"
     };
-    draw_text(app.font_body, turn_label, HUD_X, 49);
+    draw_text(app.font_body, turn_label, HUD_X, 45);
 
     if let Some(outcome) = app.game.outcome() {
         let winner_text: &[u8] = match outcome {
@@ -185,16 +190,16 @@ fn draw_hud(app: &PlaydateApp) {
             GameOutcome::Winner(Piece::White) => b"WHITE WINS!",
             GameOutcome::Tie => b"TIE GAME!",
         };
-        draw_text(app.font_title, winner_text, HUD_X, 66);
+        draw_text(app.font_title, winner_text, HUD_X, 61);
     } else {
         let player = app.game.current_turn().player;
         match player {
             Piece::Black => unsafe {
-                api!(graphics.fillEllipse)(HUD_X, 67, 14, 14, 0.0, 0.0, black);
+                api!(graphics.fillEllipse)(HUD_X, 62, 14, 14, 0.0, 0.0, black);
             },
             Piece::White => unsafe {
-                api!(graphics.fillEllipse)(HUD_X, 67, 14, 14, 0.0, 0.0, white);
-                api!(graphics.drawEllipse)(HUD_X, 67, 14, 14, 2, 0.0, 0.0, black);
+                api!(graphics.fillEllipse)(HUD_X, 62, 14, 14, 0.0, 0.0, white);
+                api!(graphics.drawEllipse)(HUD_X, 62, 14, 14, 2, 0.0, 0.0, black);
             },
         }
         let side_text: &[u8] = match (player, app.ai.is_some()) {
@@ -203,36 +208,52 @@ fn draw_hud(app: &PlaydateApp) {
             (Piece::Black, false) => b"BLACK",
             (Piece::White, false) => b"WHITE",
         };
-        draw_text(app.font_body, side_text, HUD_X + 20, 68);
+        draw_text(app.font_body, side_text, HUD_X + 20, 63);
     }
-    draw_divider(90);
+    draw_divider(81);
 
     // 3. Live Score.
-    draw_text(app.font_body, b"SCORE", HUD_X, 96);
+    draw_text(app.font_body, b"SCORE", HUD_X, 86);
 
     let black_score = app.game.score().for_player(Piece::Black);
     let white_score = app.game.score().for_player(Piece::White);
 
     unsafe {
-        api!(graphics.fillEllipse)(HUD_X, 114, 10, 10, 0.0, 0.0, black);
+        api!(graphics.fillEllipse)(HUD_X, 103, 10, 10, 0.0, 0.0, black);
     }
-    draw_text(app.font_body, b"BLACK", HUD_X + 16, 113);
+    draw_text(app.font_body, b"BLACK", HUD_X + 16, 102);
     let mut b_buf = StackStr::<8>::new();
     let _ = write!(b_buf, "{:2}", black_score);
-    draw_text_right(app.font_body, b_buf.as_bytes(), HUD_RIGHT, 113);
+    draw_text_right(app.font_body, b_buf.as_bytes(), HUD_RIGHT, 102);
 
     unsafe {
-        api!(graphics.fillEllipse)(HUD_X, 131, 10, 10, 0.0, 0.0, white);
-        api!(graphics.drawEllipse)(HUD_X, 131, 10, 10, 2, 0.0, 0.0, black);
+        api!(graphics.fillEllipse)(HUD_X, 119, 10, 10, 0.0, 0.0, white);
+        api!(graphics.drawEllipse)(HUD_X, 119, 10, 10, 2, 0.0, 0.0, black);
     }
-    draw_text(app.font_body, b"WHITE", HUD_X + 16, 130);
+    draw_text(app.font_body, b"WHITE", HUD_X + 16, 118);
     let mut w_buf = StackStr::<8>::new();
     let _ = write!(w_buf, "{:2}", white_score);
-    draw_text_right(app.font_body, w_buf.as_bytes(), HUD_RIGHT, 130);
+    draw_text_right(app.font_body, w_buf.as_bytes(), HUD_RIGHT, 118);
 
-    draw_divider(148);
+    draw_divider(134);
 
-    // 4. Overall Game State Banner.
+    // 4. Last Played Move.
+    draw_text(app.font_body, b"LAST MOVE", HUD_X, 139);
+    let mut last_buf = StackStr::<12>::new();
+    if let Some((who, coord)) = app.last_move {
+        let side = match who {
+            Piece::Black => 'B',
+            Piece::White => 'W',
+        };
+        let col_ch = (b'A' + (coord.col as u8)) as char;
+        let row_num = coord.row + 1;
+        let _ = write!(last_buf, "{}: {}{}", side, col_ch, row_num);
+    } else {
+        let _ = write!(last_buf, "--");
+    }
+    draw_text_right(app.font_body, last_buf.as_bytes(), HUD_RIGHT, 139);
+
+    // 5. Overall Game State Banner.
     let mut status_buf = StackStr::<32>::new();
     let (inverted, status_bytes): (bool, &[u8]) = if app.ai_pending {
         (true, b"AI THINKING...")
@@ -258,7 +279,7 @@ fn draw_hud(app: &PlaydateApp) {
         }
     };
 
-    let box_y = 155;
+    let box_y = 157;
     let box_h = 26;
     if inverted {
         unsafe {
@@ -278,7 +299,7 @@ fn draw_hud(app: &PlaydateApp) {
 
     draw_divider(190);
 
-    // 5. Controls Legend.
+    // 6. Controls Legend.
     let action_hint: &[u8] = if app.game.is_game_over() {
         b"A: NEW GAME"
     } else {
